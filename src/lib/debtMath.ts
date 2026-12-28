@@ -1,5 +1,6 @@
 export type DebtModel = 'apr' | 'flat' | 'credit_card_minpay' | 'interest_only';
 
+export type RateUnit = 'monthly' | 'nominal_apr' | 'effective_apr';
 export type RateInputMode = 'annual' | 'monthly';
 
 export interface DebtItem {
@@ -10,15 +11,11 @@ export interface DebtItem {
   principal: number;
   /** Whether the user has not yet entered / does not know the interest rate */
   rateUnknown?: boolean;
-  /**
-   * Rate percentage depending on model:
-   * - apr: nominal annual APR % (e.g. 18.5)
-   * - flat: monthly flat rate % (e.g. 0.14 for 0.14%/mo)
-   * - credit_card_minpay: monthly rate % (if rateInputMode === 'monthly', e.g. 2.625) or effective/nominal annual %
-   * - interest_only: simple annual rate % (e.g. 58 for 58% p.a.) or daily rate % if dailyRatePct is used
-   */
+  /** Quoted percent, never converted in storage. Flat quotes are always monthly. */
   ratePct: number | null;
-  /** For credit_card_minpay: whether ratePct is monthly (e.g. 2.625%) or annual */
+  rateUnit?: RateUnit;
+  rateUnitNeedsConfirm?: boolean;
+  /** Older card records used this field. */
   rateInputMode?: RateInputMode;
   /** For flat / apr fixed-term loans: total or remaining months */
   termMonths?: number;
@@ -28,7 +25,7 @@ export interface DebtItem {
   monthlyPayment?: number;
   /** For credit_card_minpay: % of principal included in min pay (default 1%) */
   minPayPrincipalPct?: number;
-  /** For credit_card_minpay: minimum floor payment in HKD (default 50 or 200) */
+  /** For credit_card_minpay: minimum floor payment in HKD */
   minPayFloor?: number;
   /** Whether this debt is active in calculations */
   active: boolean;
@@ -114,57 +111,74 @@ export interface ConsolidationInput {
   termMonths: number;
   annualFeePct?: number;
   oneTimeFee?: number;
+  feeTiming?: 'financed' | 'upfront';
 }
 
-export interface ConsolidationComparison {
+export type ConsolidationComparison = {
   selectedPrincipal: number;
-  currentMonthlyPayment: number;
-  currentTotalInterest: number;
-  currentPayoffMonths: number | null;
   newMonthlyPayment: number;
   newTotalInterestAndFees: number;
   newEffectiveAprPct: number;
   newNominalAprPct: number;
-  monthlyCashflowDiff: number; // positive = saves monthly cashflow
-  netInterestSavings: number; // positive = saves total interest+fees
+} & ({
+  status: 'comparable';
+  currentMonthlyPayment: number;
+  currentTotalInterest: number;
+  currentPayoffMonths: number;
+  monthlyCashflowDiff: number;
+  netInterestSavings: number;
+} | {
+  status: 'not_comparable';
+  currentMonthlyPayment: null;
+  currentTotalInterest: null;
+  currentPayoffMonths: null;
+  monthlyCashflowDiff: null;
+  netInterestSavings: null;
+});
+
+export const MAX_SIM_MONTHS = 600;
+export const DEFAULT_CARD_FLOOR = 50;
+
+function validTerm(n: unknown): n is number {
+  return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= MAX_SIM_MONTHS;
 }
 
-const MAX_SIM_MONTHS = 600; // 50 years cap
+function checkedTerm(n: number): number {
+  if (!validTerm(n)) throw new RangeError('Expected an integer term of 1–600 months');
+  return n;
+}
 
-/**
- * Solve monthly IRR `r` for an annuity:
- * P = PMT * (1 - (1 + r)^(-N)) / r
- * Uses guaranteed-convergent bisection followed by Newton-Raphson refinement.
- */
+export function clampTerm(value: number): number {
+  return Math.min(MAX_SIM_MONTHS, Math.max(1, Math.round(value) || 1));
+}
+
+// Present value of one unit paid at each month end, stable near zero.
+function annuityFactor(rate: number, months: number): number {
+  return rate === 0 ? months : -Math.expm1(-months * Math.log1p(rate)) / rate;
+}
+
+/** Nonnegative monthly IRR by bracketed bisection. NaN means no verified root. */
 export function solveMonthlyIrr(principal: number, monthlyPayment: number, termMonths: number): number {
-  if (principal <= 0 || monthlyPayment <= 0 || termMonths <= 0) return 0;
-  const minPayment = principal / termMonths;
-  if (monthlyPayment <= minPayment + 1e-9) return 0;
+  if (!Number.isFinite(principal) || !Number.isFinite(monthlyPayment) ||
+      principal <= 0 || monthlyPayment <= 0 || !validTerm(termMonths)) return NaN;
+  const zeroPayment = principal / termMonths;
+  if (monthlyPayment === zeroPayment) return 0;
+  if (monthlyPayment < zeroPayment) return NaN;
 
-  const pvAtRate = (r: number): number => {
-    if (r <= 1e-12) return monthlyPayment * termMonths;
-    return monthlyPayment * ((1 - Math.pow(1 + r, -termMonths)) / r);
-  };
-
-  let low = 1e-9;
-  let high = 5.0; // 500% per month upper bound
-  while (pvAtRate(high) > principal && high < 100) {
-    high *= 2;
+  // The perpetuity rate bounds every finite annuity from above.
+  let low = 0;
+  let high = monthlyPayment / principal;
+  const residual = (rate: number) => monthlyPayment * annuityFactor(rate, termMonths) / principal - 1;
+  const tolerance = 1e-13;
+  if (!Number.isFinite(high) || !(residual(high) <= tolerance)) return NaN;
+  for (let i = 0; i < 100; i++) {
+    const mid = low + (high - low) / 2;
+    const error = residual(mid);
+    if (Math.abs(error) <= tolerance) return mid;
+    if (error > 0) low = mid;
+    else high = mid;
   }
-
-  for (let i = 0; i < 80; i++) {
-    const mid = (low + high) / 2;
-    const pv = pvAtRate(mid);
-    if (pv > principal) {
-      low = mid;
-    } else {
-      high = mid;
-    }
-    if (Math.abs(pv - principal) < 1e-10) {
-      return mid;
-    }
-  }
-  return (low + high) / 2;
+  return NaN;
 }
 
 /**
@@ -177,7 +191,7 @@ export function calculateFlatLoan(
   termMonths: number,
   annualFeePct = 0,
 ): FlatLoanMetrics {
-  const N = Math.max(1, Math.round(termMonths));
+  const N = checkedTerm(termMonths);
   const flatRate = flatMonthlyRatePct / 100;
   const baseMonthlyPayment = principal / N + principal * flatRate;
   const monthlyFee = (principal * (annualFeePct / 100)) / 12;
@@ -187,9 +201,12 @@ export function calculateFlatLoan(
   const totalFees = monthlyFee * N;
   const totalRepayment = principal + totalInterest + totalFees;
 
-  const baseMonthlyIrr = solveMonthlyIrr(principal, baseMonthlyPayment, N);
+  const irrPrincipal = principal > 0 ? principal : 1;
+  const irrBasePmt = irrPrincipal / N + irrPrincipal * flatRate;
+  const irrFee = (irrPrincipal * (annualFeePct / 100)) / 12;
+  const baseMonthlyIrr = solveMonthlyIrr(irrPrincipal, irrBasePmt, N);
   const withFeeMonthlyIrr =
-    monthlyFee > 0 ? solveMonthlyIrr(principal, totalMonthlyPayment, N) : baseMonthlyIrr;
+    irrFee > 0 ? solveMonthlyIrr(irrPrincipal, irrBasePmt + irrFee, N) : baseMonthlyIrr;
 
   return {
     principal,
@@ -221,7 +238,7 @@ export function calculateRuleOf78(
   termMonths: number,
   monthsPaid: number,
 ): RuleOf78Result {
-  const N = Math.max(1, Math.round(termMonths));
+  const N = checkedTerm(termMonths);
   const m = Math.max(0, Math.min(N, Math.round(monthsPaid)));
   const k = N - m;
 
@@ -247,83 +264,90 @@ export function calculateRuleOf78(
   };
 }
 
-export function getEffectiveMonthlyRate(debt: DebtItem): number | null {
+export function rateUnitOf(debt: DebtItem): RateUnit {
+  if (debt.rateUnit) return debt.rateUnit;
+  if (debt.model === 'flat') return 'monthly';
+  if (debt.model === 'credit_card_minpay') {
+    return debt.rateInputMode === 'annual' ? 'nominal_apr' : 'monthly';
+  }
+  return 'nominal_apr';
+}
+
+function monthlyRate(debt: DebtItem, flat?: FlatLoanMetrics): number | null {
   if (debt.rateUnknown || debt.ratePct === null || !Number.isFinite(debt.ratePct) || debt.ratePct < 0) {
     return null;
   }
-  switch (debt.model) {
-    case 'flat': {
-      const N = Math.max(1, Math.round(debt.termMonths ?? 12));
-      const metrics = calculateFlatLoan(debt.principal, debt.ratePct, N, debt.annualFeePct ?? 0);
-      return solveMonthlyIrr(debt.principal, metrics.totalMonthlyPayment, N);
-    }
-    case 'credit_card_minpay': {
-      if (debt.rateInputMode === 'annual') {
-        return debt.ratePct / 100 / 12;
-      }
-      // Default for HK credit cards: monthly rate % (e.g. 2.625%/mo)
-      return debt.ratePct / 100;
-    }
-    case 'interest_only': {
-      // Simple annual rate (e.g. 58% p.a. -> 58/100/12 per month)
-      return debt.ratePct / 100 / 12;
-    }
-    case 'apr':
-    default:
-      return debt.ratePct / 100 / 12;
+  if (flat) {
+    const rate = flat.withFeeNominalAprPct / 1200;
+    return Number.isFinite(rate) ? rate : null;
   }
+  const rate = debt.ratePct / 100;
+  switch (rateUnitOf(debt)) {
+    case 'monthly': return rate;
+    case 'nominal_apr': return rate / 12;
+    case 'effective_apr': return Math.expm1(Math.log1p(rate) / 12);
+  }
+}
+
+function flatMetricsFor(debt: DebtItem) {
+  if (debt.model !== 'flat') return undefined;
+  return calculateFlatLoan(debt.principal, debt.ratePct ?? 0, debt.termMonths ?? 12, debt.annualFeePct);
+}
+
+export function getEffectiveMonthlyRate(debt: DebtItem): number | null {
+  return monthlyRate(debt, flatMetricsFor(debt));
 }
 
 export function getEffectiveAprPct(debt: DebtItem): number | null {
   const r = getEffectiveMonthlyRate(debt);
-  if (r === null) return null;
-  return (Math.pow(1 + r, 12) - 1) * 100;
+  return r === null ? null : Math.expm1(12 * Math.log1p(r)) * 100;
+}
+
+// Prepare once per debt. Only card minimums and pure interest payments vary with balance.
+function preparePayment(debt: DebtItem) {
+  const flat = flatMetricsFor(debt);
+  const rate = monthlyRate(debt, flat);
+  if (rate === null) return null;
+  const term = debt.model === 'apr' && !debt.monthlyPayment && debt.termMonths !== undefined
+    ? checkedTerm(debt.termMonths) : flat?.termMonths;
+  const levelPayment = flat?.totalMonthlyPayment ??
+    (term ? debt.principal / annuityFactor(rate, term) : debt.monthlyPayment ?? 0);
+
+  // Use the PV of remaining instalments on schedule. Repeatedly compounding even
+  // sub-cent rounding errors can leave a spurious balance at long maturities.
+  const scheduledBalance = (months: number) => levelPayment * annuityFactor(rate, months);
+  const remaining = (balance: number, payment: number, month: number) => {
+    if (term && month <= term) {
+      const opening = month === 1 ? debt.principal : scheduledBalance(term - month + 1);
+      if (balance === opening && Math.abs(payment - levelPayment) < 1e-8) {
+        return scheduledBalance(term - month);
+      }
+    }
+    return Math.max(0, balance + balance * rate - payment);
+  };
+
+  const required = (balance: number) => {
+    if (balance <= 0) return 0;
+    const interest = balance * rate;
+    const due = balance + interest;
+    if (debt.model === 'credit_card_minpay') {
+      const minPay = Math.max(debt.minPayFloor ?? DEFAULT_CARD_FLOOR,
+        balance * ((debt.minPayPrincipalPct ?? 1) / 100) + interest);
+      return Math.min(due, minPay);
+    }
+    if (debt.model === 'interest_only' && debt.monthlyPayment === undefined) return interest;
+    return Math.min(due, Math.max(0, levelPayment));
+  };
+  return { rate, required, remaining, flat };
 }
 
 export function computeRequiredMonthlyPayment(debt: DebtItem, currentBalance: number): number {
-  if (currentBalance <= 0) return 0;
-  const r = getEffectiveMonthlyRate(debt) ?? 0;
-
-  if (debt.model === 'flat') {
-    const N = Math.max(1, Math.round(debt.termMonths ?? 12));
-    const flatMetrics = calculateFlatLoan(
-      debt.principal,
-      debt.ratePct ?? 0,
-      N,
-      debt.annualFeePct ?? 0,
-    );
-    return Math.min(currentBalance * (1 + r), flatMetrics.totalMonthlyPayment);
-  }
-
-  if (debt.model === 'credit_card_minpay') {
-    const interest = currentBalance * r;
-    const principalPct = (debt.minPayPrincipalPct ?? 1) / 100;
-    const floor = debt.minPayFloor ?? 50;
-    const minPay = Math.max(floor, currentBalance * principalPct + interest);
-    return Math.min(currentBalance + interest, minPay);
-  }
-
-  if (debt.model === 'interest_only') {
-    const interest = currentBalance * r;
-    const planned = debt.monthlyPayment ?? interest;
-    return Math.min(currentBalance + interest, Math.max(0, planned));
-  }
-
-  // 'apr'
-  const interest = currentBalance * r;
-  if (debt.monthlyPayment && debt.monthlyPayment > 0) {
-    return Math.min(currentBalance + interest, debt.monthlyPayment);
-  }
-  const N = Math.max(1, Math.round(debt.termMonths ?? 12));
-  if (r <= 1e-12) return currentBalance / N;
-  const pmt = (currentBalance * r) / (1 - Math.pow(1 + r, -N));
-  return Math.min(currentBalance + interest, pmt);
+  return preparePayment(debt)?.required(currentBalance) ?? 0;
 }
 
 export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
-  const rateMissing =
-    Boolean(debt.rateUnknown) || debt.ratePct === null || !Number.isFinite(debt.ratePct);
-
+  const plan = preparePayment(debt);
+  const rateMissing = plan === null;
   if (rateMissing || debt.principal <= 0) {
     return {
       debtId: debt.id,
@@ -345,46 +369,8 @@ export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
     };
   }
 
-  if (debt.model === 'flat') {
-    const N = Math.max(1, Math.round(debt.termMonths ?? 12));
-    const flatMetrics = calculateFlatLoan(debt.principal, debt.ratePct!, N, debt.annualFeePct ?? 0);
-    const r = solveMonthlyIrr(debt.principal, flatMetrics.totalMonthlyPayment, N);
-    const schedule: SingleDebtSchedulePoint[] = [];
-    let bal = debt.principal;
-    for (let m = 1; m <= N; m++) {
-      const interest = bal * r;
-      const payment = m === N ? bal + interest : flatMetrics.totalMonthlyPayment;
-      const principalPaid = Math.min(bal, payment - interest);
-      bal = Math.max(0, bal - principalPaid);
-      schedule.push({ month: m, payment, interest, principalPaid, endingBalance: bal });
-    }
-    const first = schedule[0];
-    return {
-      debtId: debt.id,
-      rateMissing: false,
-      effectiveAprPct: flatMetrics.withFeeEffectiveAprPct,
-      nominalAprPct: flatMetrics.withFeeNominalAprPct,
-      monthlyRatePct: r * 100,
-      firstMonthPayment: flatMetrics.totalMonthlyPayment,
-      firstMonthInterest: first ? first.interest : 0,
-      firstMonthPrincipal: first ? first.principalPaid : 0,
-      firstMonthInterestSharePct:
-        flatMetrics.totalMonthlyPayment > 0 && first
-          ? (first.interest / flatMetrics.totalMonthlyPayment) * 100
-          : 0,
-      payoffMonths: N,
-      totalInterest: flatMetrics.totalInterest + flatMetrics.totalFees,
-      totalPaid: flatMetrics.totalRepayment,
-      isMinPayTrap: false,
-      isZeroPrincipalReduction: false,
-      isNegativeAmortization: false,
-      flatMetrics,
-      schedule,
-    };
-  }
-
-  const r = getEffectiveMonthlyRate(debt)!;
-  const effectiveAprPct = (Math.pow(1 + r, 12) - 1) * 100;
+  const { rate: r, flat: flatMetrics } = plan;
+  const effectiveAprPct = Math.expm1(12 * Math.log1p(r)) * 100;
   const nominalAprPct = r * 12 * 100;
 
   let bal = debt.principal;
@@ -395,14 +381,13 @@ export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
 
   for (let m = 1; m <= MAX_SIM_MONTHS; m++) {
     const interest = bal * r;
-    const rawPayment = computeRequiredMonthlyPayment(debt, bal);
-    const payment = Math.min(bal + interest, rawPayment);
+    const payment = plan.required(bal);
     const principalPaid = payment - interest; // can be <= 0 if payment <= interest
-    bal = Math.max(0, bal - principalPaid);
+    bal = plan.remaining(bal, payment, m);
     totalInterest += interest;
     totalPaid += payment;
     schedule.push({ month: m, payment, interest, principalPaid, endingBalance: bal });
-    if (bal <= 0.01) {
+    if (bal <= 1e-8) {
       payoffMonths = m;
       break;
     }
@@ -429,8 +414,9 @@ export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
     firstMonthPrincipal: first.principalPaid,
     firstMonthInterestSharePct: first.payment > 0 ? (first.interest / first.payment) * 100 : 0,
     payoffMonths,
-    totalInterest,
-    totalPaid,
+    flatMetrics,
+    totalInterest: flatMetrics ? flatMetrics.totalInterest + flatMetrics.totalFees : totalInterest,
+    totalPaid: flatMetrics?.totalRepayment ?? totalPaid,
     isMinPayTrap,
     isZeroPrincipalReduction,
     isNegativeAmortization,
@@ -448,45 +434,24 @@ export function simulatePayoffStrategy(
   strategy: 'avalanche' | 'snowball',
 ): StrategyResult {
   const active = debts.filter((d) => d.active && d.principal > 0);
-  const excludedMissingRateIds = active
-    .filter((d) => Boolean(d.rateUnknown) || d.ratePct === null || !Number.isFinite(d.ratePct))
-    .map((d) => d.id);
-
-  const validDebts = active.filter((d) => !excludedMissingRateIds.includes(d.id));
-  if (validDebts.length === 0) {
-    return {
-      strategy,
-      payoffOrder: [],
-      payoffMonths: 0,
-      totalInterest: 0,
-      totalPaid: 0,
-      monthlyTotals: [],
-      excludedMissingRateIds,
-    };
-  }
-
-  // Order priority
-  const ordered = [...validDebts].sort((a, b) => {
-    if (strategy === 'avalanche') {
-      const aprA = getEffectiveAprPct(a) ?? 0;
-      const aprB = getEffectiveAprPct(b) ?? 0;
-      if (Math.abs(aprB - aprA) > 1e-6) return aprB - aprA;
-      return a.principal - b.principal;
+  const excludedMissingRateIds: string[] = [];
+  const ordered = active.flatMap((debt) => {
+    const plan = preparePayment(debt);
+    if (!plan) {
+      excludedMissingRateIds.push(debt.id);
+      return [];
     }
-    // snowball: lowest balance first
-    if (Math.abs(a.principal - b.principal) > 1e-6) return a.principal - b.principal;
-    return (getEffectiveAprPct(b) ?? 0) - (getEffectiveAprPct(a) ?? 0);
+    const apr = Math.expm1(12 * Math.log1p(plan.rate)) * 100;
+    return [{ ...plan, id: debt.id, balance: debt.principal, apr }];
   });
-
-  const balances = new Map<string, number>();
-  const monthlyRates = new Map<string, number>();
-  const basePayments = new Map<string, number>();
-
-  for (const d of ordered) {
-    balances.set(d.id, d.principal);
-    monthlyRates.set(d.id, getEffectiveMonthlyRate(d) ?? 0);
-    basePayments.set(d.id, computeRequiredMonthlyPayment(d, d.principal));
-  }
+  ordered.sort((a, b) => {
+    if (strategy === 'avalanche') {
+      if (Math.abs(b.apr - a.apr) > 1e-6) return b.apr - a.apr;
+      return a.balance - b.balance;
+    }
+    if (Math.abs(a.balance - b.balance) > 1e-6) return a.balance - b.balance;
+    return b.apr - a.apr;
+  });
 
   const payoffOrder: string[] = [];
   const monthlyTotals: Array<{ month: number; totalBalance: number; totalInterest: number }> = [];
@@ -495,56 +460,36 @@ export function simulatePayoffStrategy(
   let payoffMonths: number | null = null;
 
   // Total baseline budget = sum of initial required payments + extraMonthlyBudget
-  const baselineSum = ordered.reduce((acc, d) => acc + (basePayments.get(d.id) ?? 0), 0);
+  const baselineSum = ordered.reduce((acc, d) => acc + d.required(d.balance), 0);
   const totalBudget = baselineSum + Math.max(0, extraMonthlyBudget);
 
-  for (let m = 1; m <= MAX_SIM_MONTHS; m++) {
+  if (!ordered.length) payoffMonths = 0;
+  for (let m = 1; ordered.length && m <= MAX_SIM_MONTHS; m++) {
     let remainingBudget = totalBudget;
     let monthInterestTotal = 0;
-
-    // 1. Accrue interest and pay required minimums on all open debts
-    const dueThisMonth = new Map<string, number>();
-    for (const d of ordered) {
-      const bal = balances.get(d.id) ?? 0;
-      if (bal <= 0.01) continue;
-      const r = monthlyRates.get(d.id) ?? 0;
-      const interest = bal * r;
+    const open = ordered.filter((d) => d.balance > 0);
+    for (const d of open) {
+      const interest = d.balance * d.rate;
       monthInterestTotal += interest;
       totalInterest += interest;
-
-      const req = computeRequiredMonthlyPayment(d, bal);
-      const pay = Math.min(bal + interest, Math.min(req, remainingBudget));
+      const pay = Math.min(d.required(d.balance), remainingBudget);
       remainingBudget -= pay;
-      dueThisMonth.set(d.id, bal + interest - pay);
+      d.balance = d.remaining(d.balance, pay, m);
       totalPaid += pay;
     }
 
-    // 2. Apply any leftover budget (extra + freed rollover from paid-off debts) in strategy order
-    for (const d of ordered) {
-      if (remainingBudget <= 0.01) break;
-      const rem = dueThisMonth.get(d.id);
-      if (rem === undefined || rem <= 0.01) continue;
-      const extraPay = Math.min(rem, remainingBudget);
-      dueThisMonth.set(d.id, rem - extraPay);
+    // Spend released minimums and extra budget in the same month, in initial priority order.
+    let totalBal = 0;
+    for (const d of open) {
+      const extraPay = remainingBudget > 1e-8 ? Math.min(d.balance, remainingBudget) : 0;
       remainingBudget -= extraPay;
       totalPaid += extraPay;
-    }
-
-    // 3. Update balances and record newly paid-off debts
-    let totalBal = 0;
-    for (const d of ordered) {
-      const nextBal = dueThisMonth.get(d.id);
-      if (nextBal !== undefined) {
-        if (nextBal <= 0.01) {
-          balances.set(d.id, 0);
-          if (!payoffOrder.includes(d.id)) {
-            payoffOrder.push(d.id);
-          }
-        } else {
-          balances.set(d.id, nextBal);
-          totalBal += nextBal;
-        }
+      d.balance -= extraPay;
+      if (d.balance <= 1e-8) {
+        d.balance = 0;
+        payoffOrder.push(d.id);
       }
+      totalBal += d.balance;
     }
 
     monthlyTotals.push({
@@ -553,7 +498,7 @@ export function simulatePayoffStrategy(
       totalInterest: monthInterestTotal,
     });
 
-    if (totalBal <= 0.01) {
+    if (totalBal === 0) {
       payoffMonths = m;
       break;
     }
@@ -575,73 +520,49 @@ export function compareConsolidation(
   selectedIds: string[],
   input: ConsolidationInput,
 ): ConsolidationComparison | null {
-  const selected = debts.filter(
-    (d) =>
-      selectedIds.includes(d.id) &&
-      d.principal > 0 &&
-      !d.rateUnknown &&
-      d.ratePct !== null &&
-      Number.isFinite(d.ratePct),
-  );
-  if (selected.length === 0) return null;
+  const selected = debts.filter((d) => selectedIds.includes(d.id) && d.principal > 0);
+  const n = input.termMonths;
+  const fee = input.oneTimeFee ?? 0;
+  const annual = input.annualFeePct ?? 0;
+  if (!selected.length || !validTerm(n) ||
+      ![input.ratePct, annual, fee].every((x) => Number.isFinite(x) && x >= 0)) return null;
 
+  // A financed fee raises the instalment. An upfront fee reduces net proceeds at time zero.
   const selectedPrincipal = selected.reduce((sum, d) => sum + d.principal, 0);
+  const upfront = input.feeTiming === 'upfront' ? fee : 0;
+  const financed = selectedPrincipal + (fee - upfront);
+  const net = selectedPrincipal - upfront;
+  const base = input.model === 'flat'
+    ? financed / n + financed * (input.ratePct / 100)
+    : financed / annuityFactor(input.ratePct / 1200, n);
+  const payment = base + financed * (annual / 1200);
+  const irr = solveMonthlyIrr(net, payment, n);
+  const effective = Math.expm1(12 * Math.log1p(irr)) * 100;
+  if (!Number.isFinite(effective)) return null;
+  const offer = {
+    selectedPrincipal,
+    newMonthlyPayment: payment,
+    newTotalInterestAndFees: payment * n - net,
+    newEffectiveAprPct: effective,
+    newNominalAprPct: irr * 1200,
+  };
+
   const analyses = selected.map(analyzeDebt);
-  const currentMonthlyPayment = analyses.reduce((sum, a) => sum + a.firstMonthPayment, 0);
-  const currentTotalInterest = analyses.reduce((sum, a) => sum + a.totalInterest, 0);
-  const payoffValues = analyses.map((a) => a.payoffMonths);
-  const currentPayoffMonths = payoffValues.some((v) => v === null)
-    ? null
-    : Math.max(...(payoffValues as number[]));
-
-  const oneTimeFee = input.oneTimeFee ?? 0;
-  const financedPrincipal = selectedPrincipal + oneTimeFee;
-
-  if (input.model === 'flat') {
-    const flat = calculateFlatLoan(
-      financedPrincipal,
-      input.ratePct,
-      input.termMonths,
-      input.annualFeePct ?? 0,
-    );
-    const totalCost = flat.totalInterest + flat.totalFees + oneTimeFee;
+  if (selected.some((d) => d.model === 'interest_only') ||
+      analyses.some((a) => a.payoffMonths === null || a.isZeroPrincipalReduction ||
+        a.rateMissing || !Number.isFinite(a.totalInterest))) {
     return {
-      selectedPrincipal,
-      currentMonthlyPayment,
-      currentTotalInterest,
-      currentPayoffMonths,
-      newMonthlyPayment: flat.totalMonthlyPayment,
-      newTotalInterestAndFees: totalCost,
-      newEffectiveAprPct: flat.withFeeEffectiveAprPct,
-      newNominalAprPct: flat.withFeeNominalAprPct,
-      monthlyCashflowDiff: currentMonthlyPayment - flat.totalMonthlyPayment,
-      netInterestSavings: currentTotalInterest - totalCost,
+      ...offer, status: 'not_comparable', currentMonthlyPayment: null, currentTotalInterest: null,
+      currentPayoffMonths: null, monthlyCashflowDiff: null, netInterestSavings: null,
     };
   }
-
-  // APR consolidation loan
-  const N = Math.max(1, Math.round(input.termMonths));
-  const r = input.ratePct / 100 / 12;
-  const basePmt =
-    r <= 1e-12
-      ? financedPrincipal / N
-      : (financedPrincipal * r) / (1 - Math.pow(1 + r, -N));
-  const monthlyFee = (financedPrincipal * ((input.annualFeePct ?? 0) / 100)) / 12;
-  const totalPmt = basePmt + monthlyFee;
-  const totalInterestAndFees = totalPmt * N - selectedPrincipal;
-  const effR = solveMonthlyIrr(selectedPrincipal, totalPmt, N);
-
+  const currentMonthlyPayment = analyses.reduce((sum, a) => sum + a.firstMonthPayment, 0);
+  const currentTotalInterest = analyses.reduce((sum, a) => sum + a.totalInterest, 0);
   return {
-    selectedPrincipal,
-    currentMonthlyPayment,
-    currentTotalInterest,
-    currentPayoffMonths,
-    newMonthlyPayment: totalPmt,
-    newTotalInterestAndFees: totalInterestAndFees,
-    newEffectiveAprPct: (Math.pow(1 + effR, 12) - 1) * 100,
-    newNominalAprPct: effR * 12 * 100,
-    monthlyCashflowDiff: currentMonthlyPayment - totalPmt,
-    netInterestSavings: currentTotalInterest - totalInterestAndFees,
+    ...offer, status: 'comparable', currentMonthlyPayment, currentTotalInterest,
+    currentPayoffMonths: analyses.reduce((max, a) => Math.max(max, a.payoffMonths!), 0),
+    monthlyCashflowDiff: currentMonthlyPayment - payment,
+    netInterestSavings: currentTotalInterest - offer.newTotalInterestAndFees,
   };
 }
 
@@ -657,67 +578,116 @@ export interface PlannerState {
   debts: DebtItem[];
 }
 
-export function migrateLegacyBackup(raw: unknown): PlannerState | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
-  // Already v1 of hk-debt-planner
-  if (Array.isArray(obj.debts) && typeof obj.currency === 'string') {
-    return {
-      currency: obj.currency || 'HKD',
-      monthlyIncome: Number(obj.monthlyIncome) || 0,
-      fixedExpenses: Number(obj.fixedExpenses) || 0,
-      extraBudget: Number(obj.extraBudget) || 0,
-      debts: (obj.debts as DebtItem[]).map((d, idx) => ({
-        ...d,
-        id: d.id || `debt-${idx + 1}`,
-        name: d.name || `Debt ${idx + 1}`,
-        principal: Math.max(0, Number(d.principal) || 0),
-        active: d.active !== false,
-      })),
-    };
+function amount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function legacyNumber(value: unknown) {
+  return typeof value === 'string' && value.trim() ? Number(value) : value;
+}
+
+function debtModel(value: unknown, legacy: boolean): DebtModel | null {
+  if (value === 'flat' || value === 'apr' || value === 'credit_card_minpay' || value === 'interest_only') {
+    return value;
   }
-
-  // Legacy pfd-debt-planner-v1 shape: { cur, income, fixed, extra, debts, paid }
-  if (Array.isArray(obj.debts)) {
-    const paidSet = new Set<string>(
-      Array.isArray(obj.paid) ? obj.paid.map((x) => String(x)) : [],
-    );
-    const debts: DebtItem[] = (obj.debts as Array<Record<string, unknown>>).map((d, idx) => {
-      const id = String(d.id ?? `legacy-${idx + 1}`);
-      const rawRate = d.apr ?? d.rate ?? d.flatRate;
-      const rateNum =
-        rawRate === null || rawRate === undefined || rawRate === '' ? null : Number(rawRate);
-      const rawModel = String(d.model ?? d.type ?? 'apr').toLowerCase();
-      let model: DebtModel = 'apr';
-      if (rawModel.includes('flat')) model = 'flat';
-      else if (rawModel.includes('card') || rawModel.includes('min')) model = 'credit_card_minpay';
-      else if (rawModel.includes('interest') || rawModel.includes('daily')) model = 'interest_only';
-
-      return {
-        id,
-        name: String(d.name ?? d.title ?? `Legacy Debt ${idx + 1}`),
-        model,
-        principal: Math.max(0, Number(d.principal ?? d.balance ?? d.bal ?? 0)),
-        rateUnknown: rateNum === null || !Number.isFinite(rateNum),
-        ratePct: rateNum !== null && Number.isFinite(rateNum) ? rateNum : null,
-        termMonths: d.termMonths || d.months ? Number(d.termMonths ?? d.months) : undefined,
-        monthlyPayment:
-          d.monthlyPayment || d.minPay || d.pmt
-            ? Number(d.monthlyPayment ?? d.minPay ?? d.pmt)
-            : undefined,
-        active: !paidSet.has(id) && d.active !== false,
-      };
-    });
-
-    return {
-      currency: String(obj.cur ?? 'HKD'),
-      monthlyIncome: Number(obj.income) || 0,
-      fixedExpenses: Number(obj.fixed) || 0,
-      extraBudget: Number(obj.extra) || 0,
-      debts,
-    };
+  if (legacy) {
+    switch (value) {
+      case undefined: case 'loan': return 'apr';
+      case 'card': case 'credit_card': case 'minpay': return 'credit_card_minpay';
+      case 'flat_rate': return 'flat';
+      case 'interest': return 'interest_only';
+    }
   }
-
   return null;
+}
+
+function parseDebt(raw: unknown, legacy: boolean, index: number, paid: Set<string>): DebtItem | null {
+  if (!record(raw)) return null;
+  const model = debtModel(legacy ? raw.model ?? raw.type : raw.model, legacy);
+  const id = legacy && (raw.id === undefined || Number.isSafeInteger(raw.id))
+    ? String(raw.id ?? `legacy-${index + 1}`) : raw.id;
+  const name = legacy ? raw.name ?? raw.title ?? `Legacy Debt ${index + 1}` : raw.name;
+  const principal = legacy ? legacyNumber(raw.principal ?? raw.balance ?? raw.bal) : raw.principal;
+  const term = legacy ? legacyNumber(raw.termMonths ?? raw.months) : raw.termMonths;
+  if (!model || typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !amount(principal) ||
+      (term !== undefined && !validTerm(term)) ||
+      (typeof raw.active !== 'boolean' && !(legacy && raw.active === undefined)) ||
+      (raw.note !== undefined && typeof raw.note !== 'string')) return null;
+
+  const quote = legacy ? raw.apr ?? raw.rate ?? raw.flatRate : raw.ratePct;
+  const ratePct = legacy ? (quote === '' || quote == null ? null : legacyNumber(quote)) : quote;
+  const mode = raw.rateInputMode;
+  const unit = raw.rateUnit;
+  if ((ratePct !== null && !amount(ratePct)) ||
+      (mode !== undefined && mode !== 'annual' && mode !== 'monthly') ||
+      (unit !== undefined && unit !== 'monthly' && unit !== 'nominal_apr' && unit !== 'effective_apr') ||
+      (raw.rateUnknown !== undefined && typeof raw.rateUnknown !== 'boolean') ||
+      (raw.rateUnitNeedsConfirm !== undefined && typeof raw.rateUnitNeedsConfirm !== 'boolean')) return null;
+
+  const legacyApr = legacy && raw.apr != null && raw.apr !== '';
+  const inferredUnit: RateUnit =
+    model === 'flat'
+      ? 'monthly'
+      : legacyApr
+        ? 'nominal_apr'
+        : model === 'credit_card_minpay'
+          ? (mode === 'annual' ? 'nominal_apr' : 'monthly')
+          : 'nominal_apr';
+  const rateUnit = unit ?? inferredUnit;
+  if ((model === 'flat' && rateUnit !== 'monthly') || (legacyApr && rateUnit === 'monthly')) return null;
+
+  const debt: DebtItem = {
+    id, name, model, principal, ratePct, rateUnit,
+    active: raw.active !== false && !paid.has(id),
+  };
+  if (raw.rateUnknown || (legacy && ratePct === null)) debt.rateUnknown = true;
+  if (raw.rateUnitNeedsConfirm || (!unit && rateUnit !== 'monthly' && ratePct !== null)) {
+    debt.rateUnitNeedsConfirm = true;
+  }
+  if (raw.note !== undefined) debt.note = raw.note;
+  for (const key of ['monthlyPayment', 'minPayPrincipalPct', 'minPayFloor', 'annualFeePct'] as const) {
+    const value = legacy ? legacyNumber(key === 'monthlyPayment'
+      ? raw.monthlyPayment ?? raw.minPay ?? raw.pmt : raw[key]) : raw[key];
+    if (value === undefined) continue;
+    if (!amount(value)) return null;
+    debt[key] = value;
+  }
+  const resolvedTerm = term ?? (model === 'flat' ? 12 : undefined);
+  if (resolvedTerm !== undefined) debt.termMonths = resolvedTerm;
+  return debt;
+}
+
+/** Accept only the two known v1 shapes. Validate all rows before doing any schedule work. */
+export function migrateLegacyBackup(raw: unknown): PlannerState | null {
+  if (!record(raw) || !Array.isArray(raw.debts) ||
+      (raw.version !== undefined && raw.version !== 1)) return null;
+  const legacy = raw.currency === undefined && typeof raw.cur === 'string';
+  const currency = legacy ? raw.cur : raw.currency;
+  const monthlyIncome = legacy ? legacyNumber(raw.income ?? 0) : raw.monthlyIncome;
+  const fixedExpenses = legacy ? legacyNumber(raw.fixed ?? 0) : raw.fixedExpenses;
+  const extraBudget = legacy ? legacyNumber(raw.extra ?? 0) : raw.extraBudget;
+  if (typeof currency !== 'string' || !currency.trim() || !amount(monthlyIncome) ||
+      !amount(fixedExpenses) || !amount(extraBudget)) return null;
+
+  const paid = new Set<string>();
+  if (legacy && raw.paid !== undefined) {
+    if (!Array.isArray(raw.paid)) return null;
+    for (const id of raw.paid) {
+      if (typeof id !== 'string' && !Number.isSafeInteger(id)) return null;
+      paid.add(String(id));
+    }
+  }
+  const debts: DebtItem[] = [];
+  const ids = new Set<string>();
+  for (const row of raw.debts) {
+    const debt = parseDebt(row, legacy, debts.length, paid);
+    if (!debt || ids.has(debt.id)) return null;
+    ids.add(debt.id);
+    debts.push(debt);
+  }
+  return { currency, monthlyIncome, fixedExpenses, extraBudget, debts };
 }

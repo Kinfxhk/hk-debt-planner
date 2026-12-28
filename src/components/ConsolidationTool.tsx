@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { compareConsolidation, type DebtItem } from '../lib/debtMath';
+import { clampTerm, MAX_SIM_MONTHS, compareConsolidation, type DebtItem } from '../lib/debtMath';
 import { COPY, type Locale } from '../lib/i18n';
 
 interface ConsolidationToolProps {
@@ -10,33 +10,26 @@ interface ConsolidationToolProps {
 
 export function ConsolidationTool({ debts, locale, currency }: ConsolidationToolProps) {
   const t = COPY[locale].consolidation;
-  const activeValidDebts = debts.filter(
-    (d) => d.active && d.principal > 0 && !d.rateUnknown && d.ratePct !== null,
-  );
+  const activeDebts = debts.filter((d) => d.active && d.principal > 0);
 
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    activeValidDebts.map((d) => d.id),
-  );
+  // Newly loaded scenarios start selected, while an explicit empty selection stays empty.
+  const [unchecked, setUnchecked] = useState<string[]>([]);
+  const selectedIds = activeDebts.filter((d) => !unchecked.includes(d.id)).map((d) => d.id);
   const [model, setModel] = useState<'flat' | 'apr'>('flat');
   const [ratePct, setRatePct] = useState(0.45);
   const [termMonths, setTermMonths] = useState(48);
   const [annualFeePct, setAnnualFeePct] = useState(0);
+  const [feeTiming, setFeeTiming] = useState<'financed' | 'upfront'>('financed');
   const [oneTimeFee, setOneTimeFee] = useState(0);
 
   const toggleId = (id: string) => {
-    setSelectedIds((prev) =>
+    setUnchecked((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
   };
 
-  // Keep selectedIds synced to valid IDs if user switched scenario
-  const validSelectedIds = selectedIds.filter((id) =>
-    activeValidDebts.some((d) => d.id === id),
-  );
-  const effectiveSelectedIds =
-    validSelectedIds.length > 0 ? validSelectedIds : activeValidDebts.map((d) => d.id);
-
-  const cmp = compareConsolidation(debts, effectiveSelectedIds, {
+  const cmp = compareConsolidation(activeDebts, selectedIds, {
+    feeTiming,
     model,
     ratePct,
     termMonths,
@@ -59,8 +52,8 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
           {t.selectDebts}
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {activeValidDebts.map((d) => {
-            const checked = effectiveSelectedIds.includes(d.id);
+          {activeDebts.map((d) => {
+            const checked = selectedIds.includes(d.id);
             return (
               <label
                 key={d.id}
@@ -116,9 +109,9 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
             id="bt-term"
             type="number"
             min={1}
-            max={120}
+            max={MAX_SIM_MONTHS}
             value={termMonths}
-            onChange={(e) => setTermMonths(Math.max(1, Math.round(Number(e.target.value) || 1)))}
+            onChange={(e) => setTermMonths(clampTerm(Number(e.target.value)))}
           />
         </div>
         <div className="field">
@@ -143,17 +136,24 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
             onChange={(e) => setOneTimeFee(Math.max(0, Number(e.target.value) || 0))}
           />
         </div>
+        <div className="field">
+          <label htmlFor="bt-timing">{t.feeTiming}</label>
+          <select id="bt-timing" value={feeTiming}
+            onChange={(e) => setFeeTiming(e.target.value as 'financed' | 'upfront')}>
+            <option value="financed">{t.financed}</option>
+            <option value="upfront">{t.upfront}</option>
+          </select>
+        </div>
       </div>
+      <p className="assumptions">{t.assumptions}</p>
 
       {!cmp ? (
-        <p style={{ marginTop: 14, color: 'var(--text-secondary)' }}>{t.selectPrompt}</p>
+        <p role="status">{selectedIds.length ? t.invalidOffer : t.selectPrompt}</p>
       ) : (
         <div style={{ marginTop: 16 }}>
-          <div
-            className={`banner ${cmp.netInterestSavings >= 0 ? 'banner-good' : 'banner-danger'}`}
-          >
-            {cmp.netInterestSavings >= 0 ? t.worthIt : t.notWorthIt}
-          </div>
+          {cmp.status === 'not_comparable' && (
+            <div className="banner banner-warn" role="status">{t.notComparable}</div>
+          )}
 
           <div
             tabIndex={0}
@@ -173,7 +173,7 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
                 <tr>
                   <td>{t.monthlyPay}</td>
                   <td data-label={t.currentTotal} className="tabular">
-                    {fmt(cmp.currentMonthlyPayment)}
+                    {cmp.status === 'comparable' ? fmt(cmp.currentMonthlyPayment) : '—'}
                   </td>
                   <td data-label={t.newLoan} className="tabular">
                     {fmt(cmp.newMonthlyPayment)}
@@ -182,7 +182,7 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
                 <tr>
                   <td>{t.totalCost}</td>
                   <td data-label={t.currentTotal} className="tabular">
-                    {fmt(cmp.currentTotalInterest)}
+                    {cmp.status === 'comparable' ? fmt(cmp.currentTotalInterest) : '—'}
                   </td>
                   <td data-label={t.newLoan} className="tabular">
                     {fmt(cmp.newTotalInterestAndFees)}
@@ -201,32 +201,34 @@ export function ConsolidationTool({ debts, locale, currency }: ConsolidationTool
             </table>
           </div>
 
-          <div className="kpi-grid" style={{ marginTop: 14, marginBottom: 0 }}>
-            <div className="kpi-box">
-              <div className="kpi-label">{t.monthlyDiff}</div>
-              <div
-                className="kpi-value tabular"
-                style={{
-                  color: cmp.monthlyCashflowDiff >= 0 ? 'var(--good)' : 'var(--warn)',
-                }}
-              >
-                {cmp.monthlyCashflowDiff >= 0 ? '+' : ''}
-                {fmt(cmp.monthlyCashflowDiff)}
+          {cmp.status === 'comparable' && (
+            <div className="kpi-grid" style={{ marginTop: 14, marginBottom: 0 }}>
+              <div className="kpi-box">
+                <div className="kpi-label">{t.monthlyDiff}</div>
+                <div
+                  className="kpi-value tabular"
+                  style={{
+                    color: cmp.monthlyCashflowDiff >= 0 ? 'var(--good)' : 'var(--warn)',
+                  }}
+                >
+                  {cmp.monthlyCashflowDiff >= 0 ? '+' : ''}
+                  {fmt(cmp.monthlyCashflowDiff)}
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">{t.netSavings}</div>
+                <div
+                  className="kpi-value tabular"
+                  style={{
+                    color: cmp.netInterestSavings >= 0 ? 'var(--good)' : 'var(--danger)',
+                  }}
+                >
+                  {cmp.netInterestSavings >= 0 ? '+' : ''}
+                  {fmt(cmp.netInterestSavings)}
+                </div>
               </div>
             </div>
-            <div className="kpi-box">
-              <div className="kpi-label">{t.netSavings}</div>
-              <div
-                className="kpi-value tabular"
-                style={{
-                  color: cmp.netInterestSavings >= 0 ? 'var(--good)' : 'var(--danger)',
-                }}
-              >
-                {cmp.netInterestSavings >= 0 ? '+' : ''}
-                {fmt(cmp.netInterestSavings)}
-              </div>
-            </div>
-          </div>
+          )}
         </div>
       )}
     </div>

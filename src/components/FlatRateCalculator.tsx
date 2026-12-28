@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { calculateFlatLoan, calculateRuleOf78 } from '../lib/debtMath';
+import { clampTerm, MAX_SIM_MONTHS, calculateFlatLoan, calculateRuleOf78 } from '../lib/debtMath';
 import { COPY, type Locale } from '../lib/i18n';
 
 interface FlatRateCalculatorProps {
@@ -60,10 +60,10 @@ export function FlatRateCalculator({ locale, currency }: FlatRateCalculatorProps
               id="flat-n"
               type="number"
               min={1}
-              max={120}
+              max={MAX_SIM_MONTHS}
               value={termMonths}
               onChange={(e) => {
-                const v = Math.max(1, Math.round(Number(e.target.value) || 1));
+                const v = clampTerm(Number(e.target.value));
                 setTermMonths(v);
                 if (monthsPaid > v) setMonthsPaid(v);
               }}
@@ -82,51 +82,61 @@ export function FlatRateCalculator({ locale, currency }: FlatRateCalculatorProps
           </div>
         </div>
 
-        <div className="banner banner-warn" style={{ marginTop: 14, marginBottom: 10 }}>
-          {tw.flatTrap
-            .replace('{flat}', flatRate.toFixed(2))
-            .replace('{flat12}', flat.flatTimes12Pct.toFixed(2))
-            .replace('{eff}', flat.withFeeEffectiveAprPct.toFixed(2))}
-        </div>
+        <p className="assumptions">{t.assumptions}</p>
+        {!Number.isFinite(flat.withFeeEffectiveAprPct) ? (
+          <div role="alert" className="banner banner-warn">{t.invalid}</div>
+        ) : (
+          <>
+            <div className="banner banner-warn" style={{ marginTop: 14, marginBottom: 10 }}>
+              {tw.flatTrap
+                .replace('{flat}', flatRate.toFixed(2))
+                .replace('{flat12}', flat.flatTimes12Pct.toFixed(2))
+                .replace('{eff}', flat.withFeeEffectiveAprPct.toFixed(2))}
+            </div>
 
-        <div className="kpi-grid" style={{ marginTop: 12, marginBottom: 0 }}>
-          <div className="kpi-box">
-            <div className="kpi-label">{t.monthlyPmt}</div>
-            <div className="kpi-value tabular">{fmt(flat.totalMonthlyPayment)}</div>
-            {flat.monthlyFee > 0 && (
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                {t.basePmt}: {fmt(flat.baseMonthlyPayment)} + {t.feePmt}: {fmt(flat.monthlyFee)}
+            <div className="kpi-grid" style={{ marginTop: 12, marginBottom: 0 }}>
+              <div className="kpi-box">
+                <div className="kpi-label">{t.monthlyPmt}</div>
+                <div className="kpi-value tabular">{fmt(flat.totalMonthlyPayment)}</div>
+                {flat.monthlyFee > 0 && (
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    {t.basePmt}: {fmt(flat.baseMonthlyPayment)} + {t.feePmt}: {fmt(flat.monthlyFee)}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">{t.trueEffApr}</div>
-            <div className="kpi-value tabular" style={{ color: 'var(--danger)' }}>
-              {flat.withFeeEffectiveAprPct.toFixed(2)}%
+              <div className="kpi-box">
+                <div className="kpi-label">{t.trueEffApr}</div>
+                <div className="kpi-value tabular" style={{ color: 'var(--danger)' }}>
+                  {flat.withFeeEffectiveAprPct.toFixed(2)}%
+                </div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                  {t.trueNomApr}: {flat.withFeeNominalAprPct.toFixed(2)}%
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">{t.flatX12}</div>
+                <div className="kpi-value tabular" style={{ color: 'var(--text-muted)' }}>
+                  {flat.flatTimes12Pct.toFixed(2)}%
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">{t.totalIntFee}</div>
+                <div className="kpi-value tabular">
+                  {fmt(flat.totalInterest + flat.totalFees)}
+                </div>
+              </div>
             </div>
-            <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-              {t.trueNomApr}: {flat.withFeeNominalAprPct.toFixed(2)}%
-            </div>
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">{t.flatX12}</div>
-            <div className="kpi-value tabular" style={{ color: 'var(--text-muted)' }}>
-              {flat.flatTimes12Pct.toFixed(2)}%
-            </div>
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">{t.totalIntFee}</div>
-            <div className="kpi-value tabular">
-              {fmt(flat.totalInterest + flat.totalFees)}
-            </div>
-          </div>
-        </div>
+          </>
+        )}
       </div>
 
       <div className="card">
         <h3 style={{ marginTop: 0, fontSize: '1.05rem' }}>{t.rule78Title}</h3>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.86rem', marginTop: 4 }}>
-          {t.rule78Desc}
+          {t.rule78Desc}{' '}
+          <a href="https://www.hkma.gov.hk/eng/smart-consumers/personal-credit/" target="_blank" rel="noreferrer">
+            {t.hkma}
+          </a>
         </p>
 
         <div className="field" style={{ maxWidth: 240, marginTop: 10 }}>

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   analyzeDebt,
+  getEffectiveAprPct,
   getEffectiveMonthlyRate,
   solveMonthlyIrr,
   calculateFlatLoan,
@@ -236,6 +237,25 @@ describe('Rate units, repayment rules and strategy priority', () => {
     const restore = (d: Partial<DebtItem>) =>
       migrateLegacyBackup({ ...backup, debts: [{ ...loan, rateUnit: undefined, ...d }] })!.debts[0];
     assert.equal(restore({ model: 'credit_card_minpay', rateInputMode: 'monthly' }).rateUnit, 'monthly');
+    assert.equal(restore({ model: 'credit_card_minpay', ratePct: 2.625 }).rateUnit, 'monthly');
+    assert.equal(restore({ model: 'credit_card_minpay', ratePct: 2.625 }).rateUnitNeedsConfirm, undefined);
+    assert.equal(restore({ model: 'credit_card_minpay', rateInputMode: 'annual', ratePct: 34.5 }).rateUnit, 'nominal_apr');
+    assert.equal(restore({ model: 'credit_card_minpay', rateInputMode: 'annual', ratePct: 34.5 }).rateUnitNeedsConfirm, true);
+    // Leftover rateInputMode from previous editor switches must not corrupt apr/interest_only/flat restores
+    const aprLeftover = restore({ model: 'apr', rateInputMode: 'monthly', ratePct: 12 });
+    assert.equal(aprLeftover.rateUnit, 'nominal_apr');
+    assert.equal(aprLeftover.rateUnitNeedsConfirm, true);
+    const ioLeftover = restore({ model: 'interest_only', rateInputMode: 'monthly', ratePct: 12 });
+    assert.equal(ioLeftover.rateUnit, 'nominal_apr');
+    assert.equal(ioLeftover.rateUnitNeedsConfirm, true);
+    const flatLeftover = restore({ model: 'flat', rateInputMode: 'annual', ratePct: 0.5, termMonths: undefined });
+    assert.equal(flatLeftover.rateUnit, 'monthly');
+    assert.equal(flatLeftover.termMonths, 12);
+    // Zero-principal flat debt with a known rate must not look rateMissing
+    const zeroFlatDebt: DebtItem = { ...loan, model: 'flat', rateUnit: 'monthly', principal: 0, ratePct: 0.5, termMonths: 12 };
+    const zeroFlat = analyzeDebt(zeroFlatDebt);
+    assert.equal(zeroFlat.rateMissing, false);
+    assert.ok(getEffectiveAprPct(zeroFlatDebt)! > 10);
     assert.equal(restore({ rateInputMode: 'annual' }).rateUnitNeedsConfirm, true);
     assert.equal(restore({}).rateUnitNeedsConfirm, true);
     assert.equal(restore({ rateUnit: 'effective_apr' }).rateUnitNeedsConfirm, undefined);

@@ -201,9 +201,12 @@ export function calculateFlatLoan(
   const totalFees = monthlyFee * N;
   const totalRepayment = principal + totalInterest + totalFees;
 
-  const baseMonthlyIrr = solveMonthlyIrr(principal, baseMonthlyPayment, N);
+  const irrPrincipal = principal > 0 ? principal : 1;
+  const irrBasePmt = irrPrincipal / N + irrPrincipal * flatRate;
+  const irrFee = (irrPrincipal * (annualFeePct / 100)) / 12;
+  const baseMonthlyIrr = solveMonthlyIrr(irrPrincipal, irrBasePmt, N);
   const withFeeMonthlyIrr =
-    monthlyFee > 0 ? solveMonthlyIrr(principal, totalMonthlyPayment, N) : baseMonthlyIrr;
+    irrFee > 0 ? solveMonthlyIrr(irrPrincipal, irrBasePmt + irrFee, N) : baseMonthlyIrr;
 
   return {
     principal,
@@ -263,8 +266,10 @@ export function calculateRuleOf78(
 
 export function rateUnitOf(debt: DebtItem): RateUnit {
   if (debt.rateUnit) return debt.rateUnit;
-  if (debt.model === 'flat' || debt.rateInputMode === 'monthly') return 'monthly';
-  if (debt.model === 'credit_card_minpay' && !debt.rateInputMode) return 'monthly';
+  if (debt.model === 'flat') return 'monthly';
+  if (debt.model === 'credit_card_minpay') {
+    return debt.rateInputMode === 'annual' ? 'nominal_apr' : 'monthly';
+  }
   return 'nominal_apr';
 }
 
@@ -609,7 +614,7 @@ function parseDebt(raw: unknown, legacy: boolean, index: number, paid: Set<strin
   const principal = legacy ? legacyNumber(raw.principal ?? raw.balance ?? raw.bal) : raw.principal;
   const term = legacy ? legacyNumber(raw.termMonths ?? raw.months) : raw.termMonths;
   if (!model || typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !amount(principal) ||
-      (term !== undefined && !validTerm(term)) || (model === 'flat' && term === undefined) ||
+      (term !== undefined && !validTerm(term)) ||
       (typeof raw.active !== 'boolean' && !(legacy && raw.active === undefined)) ||
       (raw.note !== undefined && typeof raw.note !== 'string')) return null;
 
@@ -624,9 +629,16 @@ function parseDebt(raw: unknown, legacy: boolean, index: number, paid: Set<strin
       (raw.rateUnitNeedsConfirm !== undefined && typeof raw.rateUnitNeedsConfirm !== 'boolean')) return null;
 
   const legacyApr = legacy && raw.apr != null && raw.apr !== '';
-  const rateUnit = unit ?? (model === 'flat' || mode === 'monthly' ? 'monthly' : 'nominal_apr');
-  if ((model === 'flat' && rateUnit !== 'monthly') || (legacyApr && rateUnit === 'monthly') ||
-      (mode !== undefined && (mode === 'monthly') !== (rateUnit === 'monthly'))) return null;
+  const inferredUnit: RateUnit =
+    model === 'flat'
+      ? 'monthly'
+      : legacyApr
+        ? 'nominal_apr'
+        : model === 'credit_card_minpay'
+          ? (mode === 'annual' ? 'nominal_apr' : 'monthly')
+          : 'nominal_apr';
+  const rateUnit = unit ?? inferredUnit;
+  if ((model === 'flat' && rateUnit !== 'monthly') || (legacyApr && rateUnit === 'monthly')) return null;
 
   const debt: DebtItem = {
     id, name, model, principal, ratePct, rateUnit,
@@ -644,7 +656,8 @@ function parseDebt(raw: unknown, legacy: boolean, index: number, paid: Set<strin
     if (!amount(value)) return null;
     debt[key] = value;
   }
-  if (term !== undefined) debt.termMonths = term;
+  const resolvedTerm = term ?? (model === 'flat' ? 12 : undefined);
+  if (resolvedTerm !== undefined) debt.termMonths = resolvedTerm;
   return debt;
 }
 

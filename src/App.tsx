@@ -4,33 +4,25 @@ import { FlatRateCalculator } from './components/FlatRateCalculator';
 import { PayoffChart } from './components/PayoffChart';
 import {
   analyzeDebt,
+  clampTerm,
+  DEFAULT_CARD_FLOOR,
+  MAX_SIM_MONTHS,
+  rateUnitOf,
   migrateLegacyBackup,
   simulatePayoffStrategy,
   type DebtItem,
   type DebtModel,
   type PlannerState,
+  type RateUnit,
 } from './lib/debtMath';
 import { COPY, type Locale } from './lib/i18n';
 import { HK_SCENARIOS } from './lib/scenarios';
+import { loadPlanner, savePlanner, serializeBackup } from './lib/storage';
 
-const STORAGE_KEY = 'hk-debt-planner-v1';
 const THEME_KEY = 'hkdp-color-scheme';
 
 type ThemePref = 'light dark' | 'light' | 'dark';
 type TabKey = 'debts' | 'compare' | 'flatApr' | 'consolidation';
-
-function loadInitialState(): PlannerState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = migrateLegacyBackup(JSON.parse(raw));
-      if (parsed) return parsed;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return HK_SCENARIOS[0].state;
-}
 
 function loadInitialTheme(): ThemePref {
   try {
@@ -46,22 +38,27 @@ export function App() {
   const [locale, setLocale] = useState<Locale>('zh-HK');
   const [theme, setTheme] = useState<ThemePref>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<TabKey>('debts');
-  const [state, setState] = useState<PlannerState>(loadInitialState);
-  const [statusMsg, setStatusMsg] = useState<{ kind: 'good' | 'danger'; text: string } | null>(
-    null,
-  );
+  const [initial] = useState(() => loadPlanner());
+  const [state, setPlanner] = useState(initial.state ?? HK_SCENARIOS[0].state);
+  const [protectedRecord, setProtected] = useState(initial.protected);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<'importSuccess' | 'importError' | null>(null);
+  const restoreButtonRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const t = COPY[locale];
 
-  // Persist planner state
+  // Only user edits trigger autosave. Keep unsaved edits available for export.
+  const setState = (action: React.SetStateAction<PlannerState>) => {
+    const next = typeof action === 'function' ? action(state) : action;
+    setPlanner(next);
+    setStatusMsg(null);
+    setSaveFailed(savePlanner(next, protectedRecord) === 'failed');
+  };
+
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // ignore
-    }
-  }, [state]);
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   // Sync theme meta tag & storage
   useEffect(() => {
@@ -115,11 +112,13 @@ export function App() {
 
   const avalanche = simulatePayoffStrategy(state.debts, state.extraBudget, 'avalanche');
   const snowball = simulatePayoffStrategy(state.debts, state.extraBudget, 'snowball');
-  const interestSaved = Math.max(0, snowball.totalInterest - avalanche.totalInterest);
-  const monthsSaved =
-    avalanche.payoffMonths !== null && snowball.payoffMonths !== null
-      ? Math.max(0, snowball.payoffMonths - avalanche.payoffMonths)
-      : 0;
+  const difference =
+    missingRateCount === 0 && avalanche.payoffMonths !== null && snowball.payoffMonths !== null
+      ? {
+          interest: snowball.totalInterest - avalanche.totalInterest,
+          months: snowball.payoffMonths - avalanche.payoffMonths,
+        }
+      : null;
 
   const debtNameMap = new Map(state.debts.map((d) => [d.id, d.name]));
 
@@ -132,11 +131,12 @@ export function App() {
 
   const addDebt = () => {
     const newDebt: DebtItem = {
-      id: `debt-${Date.now()}`,
+      id: crypto.randomUUID(),
       name: locale === 'zh-HK' ? `新債務 ${state.debts.length + 1}` : `Debt ${state.debts.length + 1}`,
       model: 'apr',
       principal: 30000,
       ratePct: 18,
+      rateUnit: 'nominal_apr',
       monthlyPayment: 1200,
       active: true,
     };
@@ -148,7 +148,7 @@ export function App() {
   };
 
   const exportJson = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const blob = new Blob([serializeBackup(state)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -164,12 +164,22 @@ export function App() {
       const text = await file.text();
       const parsed = migrateLegacyBackup(JSON.parse(text));
       if (!parsed) throw new Error('Invalid');
-      setState(parsed);
-      setStatusMsg({ kind: 'good', text: t.importSuccess });
+      if (!window.confirm(t.confirmRestore.replace('{count}', String(parsed.debts.length)))) return;
+      // Replace storage first. On quota failure the current plan and original record survive.
+      if (savePlanner(parsed, false) !== 'saved') {
+        setStatusMsg(null);
+        setSaveFailed(true);
+        return;
+      }
+      setPlanner(parsed);
+      setProtected(false);
+      setSaveFailed(false);
+      setStatusMsg('importSuccess');
     } catch {
-      setStatusMsg({ kind: 'danger', text: t.importError });
+      setStatusMsg('importError');
     } finally {
       e.target.value = '';
+      restoreButtonRef.current?.focus();
     }
   };
 
@@ -218,12 +228,14 @@ export function App() {
             <button
               type="button"
               className="btn btn-sm"
+              ref={restoreButtonRef}
               onClick={() => fileInputRef.current?.click()}
             >
               {t.loadBackup}
             </button>
             <input
               ref={fileInputRef}
+              aria-label={t.loadBackup}
               type="file"
               accept="application/json"
               style={{ display: 'none' }}
@@ -238,10 +250,7 @@ export function App() {
               key={sc.id}
               type="button"
               className="scenario-btn"
-              onClick={() => {
-                setState(sc.state);
-                setStatusMsg(null);
-              }}
+              onClick={() => setState(sc.state)}
             >
               <span className="scenario-tag">
                 {locale === 'zh-HK' ? sc.tagZh : sc.tagEn}
@@ -254,14 +263,20 @@ export function App() {
         </div>
       </section>
 
+      {protectedRecord && <div className="banner banner-danger" role="alert">{t.protectedStorage}</div>}
+      {saveFailed && <div className="banner banner-danger" role="alert">{t.saveFailed}</div>}
       {statusMsg && (
-        <div className={`banner ${statusMsg.kind === 'good' ? 'banner-good' : 'banner-danger'}`}>
-          {statusMsg.text}
+        <div role={statusMsg === 'importSuccess' ? 'status' : 'alert'}
+          className={`banner ${statusMsg === 'importSuccess' ? 'banner-good' : 'banner-danger'}`}>
+          {t[statusMsg]}
         </div>
+      )}
+      {activeDebts.some((d) => d.rateUnitNeedsConfirm) && (
+        <div className="banner banner-warn" role="status">{t.confirmUnits}</div>
       )}
 
       {missingRateCount > 0 && (
-        <div className="banner banner-warn">
+        <div className="banner banner-warn" role="status">
           {t.missingRateBanner.replace('{count}', String(missingRateCount))}
         </div>
       )}
@@ -279,7 +294,7 @@ export function App() {
         <div className="kpi-box">
           <div className="kpi-label">{t.summaryWeightedApr}</div>
           <div className="kpi-value tabular" style={{ color: weightedApr > 20 ? 'var(--danger)' : undefined }}>
-            {weightedApr.toFixed(2)}%
+            {validPrincipalSum ? `${weightedApr.toFixed(2)}%` : '—'}
           </div>
         </div>
         <div className="kpi-box">
@@ -375,12 +390,15 @@ export function App() {
             </button>
           </div>
 
-          {state.debts.map((debt) => {
+          {state.debts.map((debt, index) => {
+            const prefix = `debt-${index}`;
+            const unit = rateUnitOf(debt);
+            const fixed = debt.model === 'apr' && !debt.monthlyPayment && debt.termMonths !== undefined;
             const analysis = analyzeDebt(debt);
             return (
               <article key={debt.id} className="debt-card">
                 <div className="debt-card-header">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 240px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 240px', minWidth: 0 }}>
                     <input
                       type="checkbox"
                       checked={debt.active}
@@ -398,6 +416,7 @@ export function App() {
                         borderRadius: 6,
                         padding: '5px 8px',
                         width: '100%',
+                        minWidth: 0,
                         background: 'var(--bg-page)',
                         color: 'var(--text-primary)',
                       }}
@@ -415,18 +434,21 @@ export function App() {
 
                 <div className="debt-grid">
                   <div className="field">
-                    <label>{t.fields.model}</label>
+                    <label htmlFor={`${prefix}-model`}>{t.fields.model}</label>
                     <select
+                      id={`${prefix}-model`}
                       value={debt.model}
                       onChange={(e) => {
                         const nextModel = e.target.value as DebtModel;
                         const patch: Partial<DebtItem> = { model: nextModel };
-                        if (nextModel === 'flat' && !debt.termMonths) patch.termMonths = 24;
-                        if (nextModel === 'credit_card_minpay') {
-                          patch.rateInputMode = 'monthly';
-                          patch.minPayPrincipalPct = debt.minPayPrincipalPct ?? 1;
-                          patch.minPayFloor = debt.minPayFloor ?? 200;
+                        if (nextModel === 'flat' || debt.model === 'flat') {
+                          // A flat quote cannot be reused as a reducing-balance rate.
+                          patch.ratePct = null;
+                          patch.rateUnit = nextModel === 'flat' ? 'monthly' : 'nominal_apr';
+                          patch.rateUnitNeedsConfirm = false;
                         }
+                        if (nextModel === 'flat') patch.termMonths = debt.termMonths ?? 24;
+                        if (nextModel === 'interest_only') patch.monthlyPayment = undefined;
                         updateDebt(debt.id, patch);
                       }}
                     >
@@ -438,8 +460,9 @@ export function App() {
                   </div>
 
                   <div className="field">
-                    <label>{t.fields.principal}</label>
+                    <label htmlFor={`${prefix}-principal`}>{t.fields.principal}</label>
                     <input
+                      id={`${prefix}-principal`}
                       type="number"
                       min={0}
                       step={500}
@@ -451,19 +474,14 @@ export function App() {
                   </div>
 
                   <div className="field">
-                    <label>
-                      {debt.model === 'flat'
-                        ? t.fields.rateFlat
-                        : debt.model === 'credit_card_minpay'
-                          ? t.fields.rateCardMonthly
-                          : debt.model === 'interest_only'
-                            ? t.fields.rateSimpleAnnual
-                            : t.fields.rateApr}
+                    <label htmlFor={`${prefix}-rate`}>
+                      {debt.model === 'flat' ? t.fields.rateFlat : t.units[unit]}
                     </label>
                     <input
                       type="number"
                       min={0}
-                      step={0.01}
+                      step="any"
+                      id={`${prefix}-rate`}
                       disabled={Boolean(debt.rateUnknown)}
                       value={debt.ratePct ?? ''}
                       onChange={(e) =>
@@ -472,9 +490,10 @@ export function App() {
                         })
                       }
                     />
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                    <label htmlFor={`${prefix}-unknown`} style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
                       <input
                         type="checkbox"
+                        id={`${prefix}-unknown`}
                         checked={Boolean(debt.rateUnknown)}
                         onChange={(e) => updateDebt(debt.id, { rateUnknown: e.target.checked })}
                       />
@@ -482,61 +501,98 @@ export function App() {
                     </label>
                   </div>
 
-                  {debt.model === 'flat' && (
-                    <>
-                      <div className="field">
-                        <label>{t.fields.termMonths}</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={120}
-                          value={debt.termMonths ?? 24}
-                          onChange={(e) =>
-                            updateDebt(debt.id, {
-                              termMonths: Math.max(1, Math.round(Number(e.target.value) || 1)),
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label>{t.fields.annualFeePct}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          step={0.1}
-                          value={debt.annualFeePct ?? 0}
-                          onChange={(e) =>
-                            updateDebt(debt.id, {
-                              annualFeePct: Math.max(0, Number(e.target.value) || 0),
-                            })
-                          }
-                        />
-                      </div>
-                    </>
+                  {debt.model !== 'flat' && (
+                    <div className="field">
+                      <label htmlFor={`${prefix}-unit`}>{t.fields.rateUnit}</label>
+                      <select
+                        id={`${prefix}-unit`}
+                        value={unit}
+                        onChange={(e) => updateDebt(debt.id, {
+                          rateUnit: e.target.value as RateUnit, rateUnitNeedsConfirm: false,
+                        })}
+                      >
+                        {(['monthly', 'nominal_apr', 'effective_apr'] as const).map((key) =>
+                          <option key={key} value={key}>{t.units[key]}</option>
+                        )}
+                      </select>
+                      {debt.rateUnitNeedsConfirm && (
+                        <button type="button" className="btn btn-sm"
+                          onClick={() => updateDebt(debt.id, { rateUnitNeedsConfirm: false })}>
+                          {t.confirmUnit}
+                        </button>
+                      )}
+                    </div>
                   )}
 
-                  {(debt.model === 'apr' || debt.model === 'interest_only') && (
+                  {debt.model === 'apr' && (
                     <div className="field">
-                      <label>{t.fields.monthlyPayment}</label>
+                      <label htmlFor={`${prefix}-plan`}>{t.fields.plan}</label>
+                      <select id={`${prefix}-plan`} value={fixed ? 'fixed' : 'custom'}
+                        onChange={(e) => updateDebt(debt.id, e.target.value === 'fixed'
+                          ? { monthlyPayment: undefined, termMonths: debt.termMonths ?? 12 }
+                          : { monthlyPayment: analysis.firstMonthPayment, termMonths: undefined })}>
+                        <option value="custom">{t.fields.custom}</option>
+                        <option value="fixed">{t.fields.fixedTerm}</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {(debt.model === 'flat' || fixed) && (
+                    <div className="field">
+                      <label htmlFor={`${prefix}-term`}>{t.fields.termMonths}</label>
+                      <input id={`${prefix}-term`} type="number" min={1} max={MAX_SIM_MONTHS}
+                        value={debt.termMonths}
+                        onChange={(e) => updateDebt(debt.id, { termMonths: clampTerm(Number(e.target.value)) })}
+                      />
+                    </div>
+                  )}
+
+                  {debt.model === 'flat' && (
+                    <div className="field">
+                      <label htmlFor={`${prefix}-annualFeePct`}>{t.fields.annualFeePct}</label>
                       <input
+                        id={`${prefix}-annualFeePct`}
                         type="number"
                         min={0}
-                        step={100}
-                        value={debt.monthlyPayment ?? 0}
+                        step={0.1}
+                        value={debt.annualFeePct ?? 0}
                         onChange={(e) =>
                           updateDebt(debt.id, {
-                            monthlyPayment: Math.max(0, Number(e.target.value) || 0),
+                            annualFeePct: Math.max(0, Number(e.target.value) || 0),
                           })
                         }
                       />
                     </div>
                   )}
 
+                  {((debt.model === 'apr' && !fixed) || debt.model === 'interest_only') && (
+                    <div className="field">
+                      <label htmlFor={`${prefix}-monthlyPayment`}>{t.fields.monthlyPayment}</label>
+                      <input
+                        id={`${prefix}-monthlyPayment`}
+                        type="number"
+                        min={0}
+                        step="any"
+                        placeholder={debt.model === 'interest_only' ? t.fields.interestOnly : undefined}
+                        value={debt.monthlyPayment ?? ''}
+                        onChange={(e) =>
+                          updateDebt(debt.id, {
+                            monthlyPayment: debt.model === 'interest_only' && !e.target.value
+                              ? undefined : Math.max(0, Number(e.target.value) || 0),
+                            termMonths: undefined,
+                          })
+                        }
+                      />
+                      {debt.model === 'interest_only' && <small>{t.fields.interestOnly}</small>}
+                    </div>
+                  )}
+
                   {debt.model === 'credit_card_minpay' && (
                     <>
                       <div className="field">
-                        <label>{t.fields.minPayPct}</label>
+                        <label htmlFor={`${prefix}-minPayPct`}>{t.fields.minPayPct}</label>
                         <input
+                          id={`${prefix}-minPayPct`}
                           type="number"
                           min={0.5}
                           step={0.5}
@@ -549,12 +605,13 @@ export function App() {
                         />
                       </div>
                       <div className="field">
-                        <label>{t.fields.minPayFloor}</label>
+                        <label htmlFor={`${prefix}-minPayFloor`}>{t.fields.minPayFloor}</label>
                         <input
+                          id={`${prefix}-minPayFloor`}
                           type="number"
                           min={0}
                           step={50}
-                          value={debt.minPayFloor ?? 200}
+                          value={debt.minPayFloor ?? DEFAULT_CARD_FLOOR}
                           onChange={(e) =>
                             updateDebt(debt.id, {
                               minPayFloor: Math.max(0, Number(e.target.value) || 0),
@@ -566,6 +623,9 @@ export function App() {
                   )}
                 </div>
 
+                {debt.model === 'credit_card_minpay' && (
+                  <p className="assumptions">{t.cardAssumptions.replace('{floor}', String(DEFAULT_CARD_FLOOR))}</p>
+                )}
                 {/* Warnings */}
                 {analysis.rateMissing && (
                   <div className="banner banner-warn" style={{ marginTop: 10, marginBottom: 0 }}>
@@ -619,7 +679,7 @@ export function App() {
                       </strong>
                     </span>
                     <span className="metric-chip">
-                      {t.metrics.totalInterest}: <strong>{fmt(analysis.totalInterest)}</strong>
+                      {t.metrics.totalInterest}: <strong>{analysis.payoffMonths === null ? '—' : fmt(analysis.totalInterest)}</strong>
                     </span>
                   </div>
                 )}
@@ -637,25 +697,32 @@ export function App() {
             {t.compare.subtitle}
           </p>
 
-          {avalanche.payoffOrder.length === 0 ? (
-            <p style={{ color: 'var(--text-secondary)' }}>{t.compare.noValidDebts}</p>
+          {avalanche.monthlyTotals.length === 0 ? (
+            <p style={{ color: 'var(--text-secondary)' }}>{missingRateCount ? t.compare.excluded : t.compare.noValidDebts}</p>
           ) : (
             <>
-              <div className="kpi-grid" style={{ marginTop: 14 }}>
-                <div className="kpi-box">
-                  <div className="kpi-label">{t.compare.interestSaved}</div>
-                  <div className="kpi-value tabular" style={{ color: 'var(--good)' }}>
-                    {fmt(interestSaved)}
+              {!difference ? (
+                <div className="banner banner-warn" role="status">
+                  {missingRateCount > 0 && <div>{t.compare.excluded}</div>}
+                  {(avalanche.payoffMonths === null || snowball.payoffMonths === null) &&
+                    <div>{t.metrics.neverPayoff}</div>}
+                </div>
+              ) : (
+                <div className="kpi-grid" style={{ marginTop: 14 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">{t.compare.interestSaved}</div>
+                    <div className="kpi-value tabular" style={{ color: difference.interest < 0 ? 'var(--warn)' : undefined }}>
+                      {fmt(difference.interest)}
+                    </div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">{t.compare.monthsSaved}</div>
+                    <div className="kpi-value tabular">
+                      {difference.months} {t.metrics.monthsUnit}
+                    </div>
                   </div>
                 </div>
-                <div className="kpi-box">
-                  <div className="kpi-label">{t.compare.monthsSaved}</div>
-                  <div className="kpi-value tabular">
-                    {monthsSaved} {t.metrics.monthsUnit}
-                  </div>
-                </div>
-              </div>
-
+              )}
               <div className="strategy-grid">
                 {[
                   {
@@ -685,7 +752,7 @@ export function App() {
                       </div>
                       <div>
                         {t.metrics.totalInterest}:{' '}
-                        <strong className="tabular">{fmt(res.totalInterest)}</strong>
+                        <strong className="tabular">{res.payoffMonths === null ? '—' : fmt(res.totalInterest)}</strong>
                       </div>
                       <div>
                         <div style={{ fontWeight: 600, marginTop: 4 }}>{t.compare.payoffOrder}:</div>

@@ -308,11 +308,23 @@ function preparePayment(debt: DebtItem) {
   const levelPayment = flat?.totalMonthlyPayment ??
     (term ? debt.principal / annuityFactor(rate, term) : debt.monthlyPayment ?? 0);
 
-  const required = (balance: number, month: number) => {
+  // Use the PV of remaining instalments on schedule. Repeatedly compounding even
+  // sub-cent rounding errors can leave a spurious balance at long maturities.
+  const scheduledBalance = (months: number) => levelPayment * annuityFactor(rate, months);
+  const remaining = (balance: number, payment: number, month: number) => {
+    if (term && month <= term) {
+      const opening = month === 1 ? debt.principal : scheduledBalance(term - month + 1);
+      if (balance === opening && Math.abs(payment - levelPayment) < 1e-8) {
+        return scheduledBalance(term - month);
+      }
+    }
+    return Math.max(0, balance + balance * rate - payment);
+  };
+
+  const required = (balance: number) => {
     if (balance <= 0) return 0;
     const interest = balance * rate;
     const due = balance + interest;
-    if (month === term) return due;
     if (debt.model === 'credit_card_minpay') {
       const minPay = Math.max(debt.minPayFloor ?? DEFAULT_CARD_FLOOR,
         balance * ((debt.minPayPrincipalPct ?? 1) / 100) + interest);
@@ -321,11 +333,11 @@ function preparePayment(debt: DebtItem) {
     if (debt.model === 'interest_only' && debt.monthlyPayment === undefined) return interest;
     return Math.min(due, Math.max(0, levelPayment));
   };
-  return { rate, required, flat };
+  return { rate, required, remaining, flat };
 }
 
 export function computeRequiredMonthlyPayment(debt: DebtItem, currentBalance: number): number {
-  return preparePayment(debt)?.required(currentBalance, 1) ?? 0;
+  return preparePayment(debt)?.required(currentBalance) ?? 0;
 }
 
 export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
@@ -364,9 +376,9 @@ export function analyzeDebt(debt: DebtItem): SingleDebtAnalysis {
 
   for (let m = 1; m <= MAX_SIM_MONTHS; m++) {
     const interest = bal * r;
-    const payment = plan.required(bal, m);
+    const payment = plan.required(bal);
     const principalPaid = payment - interest; // can be <= 0 if payment <= interest
-    bal = Math.max(0, bal - principalPaid);
+    bal = plan.remaining(bal, payment, m);
     totalInterest += interest;
     totalPaid += payment;
     schedule.push({ month: m, payment, interest, principalPaid, endingBalance: bal });
@@ -443,7 +455,7 @@ export function simulatePayoffStrategy(
   let payoffMonths: number | null = null;
 
   // Total baseline budget = sum of initial required payments + extraMonthlyBudget
-  const baselineSum = ordered.reduce((acc, d) => acc + d.required(d.balance, 1), 0);
+  const baselineSum = ordered.reduce((acc, d) => acc + d.required(d.balance), 0);
   const totalBudget = baselineSum + Math.max(0, extraMonthlyBudget);
 
   if (!ordered.length) payoffMonths = 0;
@@ -455,16 +467,16 @@ export function simulatePayoffStrategy(
       const interest = d.balance * d.rate;
       monthInterestTotal += interest;
       totalInterest += interest;
-      const pay = Math.min(d.required(d.balance, m), remainingBudget);
+      const pay = Math.min(d.required(d.balance), remainingBudget);
       remainingBudget -= pay;
-      d.balance += interest - pay;
+      d.balance = d.remaining(d.balance, pay, m);
       totalPaid += pay;
     }
 
     // Spend released minimums and extra budget in the same month, in initial priority order.
     let totalBal = 0;
     for (const d of open) {
-      const extraPay = Math.min(Math.max(0, d.balance), remainingBudget);
+      const extraPay = remainingBudget > 1e-8 ? Math.min(d.balance, remainingBudget) : 0;
       remainingBudget -= extraPay;
       totalPaid += extraPay;
       d.balance -= extraPay;

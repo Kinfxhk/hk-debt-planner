@@ -11,6 +11,7 @@ import {
   simulatePayoffStrategy,
   type DebtItem,
 } from './debtMath.ts';
+import { loadPlanner, savePlanner } from './storage.ts';
 
 describe('HK Debt Math — 6 Real HK Forum Fixtures', () => {
   it('Fixture 1: LIHKG Tax Loan (P=150,000, flat=0.14%/mo, N=24)', () => {
@@ -268,6 +269,21 @@ describe('Rate units, repayment rules and strategy priority', () => {
     });
   }
 
+  it('clears long fixed terms at maturity without compounding rounding errors', () => {
+    for (const debt of [
+      { ...loan, termMonths: 600, ratePct: 24 },
+      { ...loan, termMonths: 600, ratePct: 5, model: 'flat' as const, rateUnit: 'monthly' as const },
+    ]) {
+      const a = analyzeDebt(debt);
+      const strategy = simulatePayoffStrategy([debt], 0, 'avalanche');
+      assert.equal(a.payoffMonths, 600);
+      assert.equal(strategy.payoffMonths, a.payoffMonths);
+      near(a.schedule.at(-1)!.payment, a.firstMonthPayment);
+      near(strategy.totalInterest, a.totalInterest);
+      near(strategy.totalPaid, debt.principal + a.totalInterest);
+    }
+  });
+
   it('gives custom payments priority without silently adding a term for zero', () => {
     assert.equal(analyzeDebt({ ...loan, ratePct: 0, monthlyPayment: 2000 }).payoffMonths, 6);
     const unpaid = analyzeDebt({ ...loan, monthlyPayment: 0, termMonths: undefined });
@@ -369,5 +385,29 @@ describe('Restore validation, IRR and settlement boundaries', () => {
     near(remaining(0), 12000);
     near(remaining(6), 6332.31);
     near(remaining(12), 0);
+  });
+});
+
+describe('Local planner persistence', () => {
+  it('protects corrupt, unknown and inaccessible records through subsequent edits', () => {
+    for (const read of [
+      () => '', () => '{', () => JSON.stringify({ ...backup, version: 99 }),
+      () => { throw new Error('denied'); },
+    ]) {
+      const initial = loadPlanner(read);
+      assert.equal(initial.state, null);
+      let writes = 0;
+      assert.equal(savePlanner(backup, initial.protected, () => { writes++; }), 'protected');
+      assert.equal(writes, 0);
+    }
+  });
+
+  it('reports write failures and round-trips a confirmed, versioned backup', () => {
+    assert.equal(savePlanner(backup, false, () => { throw new Error('quota'); }), 'failed');
+    let raw: string | null = null;
+    const read = () => raw;
+    assert.equal(loadPlanner(read).protected, false);
+    assert.equal(savePlanner(backup, false, (value) => { raw = value; }), 'saved');
+    assert.deepEqual(loadPlanner(read), { state: backup, protected: false });
   });
 });

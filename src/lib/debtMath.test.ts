@@ -272,6 +272,16 @@ describe('Rate units, repayment rules and strategy priority', () => {
     near(analyzeDebt({ ...card, principal: 20 }).firstMonthPayment, 20.525);
   });
 
+  it('shows a cleared balance as paid immediately and retains its quoted APR', () => {
+    for (const debt of [loan, { ...loan, model: 'flat' as const, ratePct: 0.45, rateUnit: 'monthly' as const }]) {
+      const result = analyzeDebt({ ...debt, principal: 0 });
+      assert.equal(result.payoffMonths, 0);
+      assert.deepEqual(result.schedule, []);
+      near(result.effectiveAprPct!, getEffectiveAprPct(debt)!);
+      assert.equal(result.isZeroPrincipalReduction, false);
+    }
+  });
+
   for (const ratePct of [0, 12]) {
     it(`amortizes a ${ratePct}% nominal loan over exactly 12 months in all three paths`, () => {
       const debt = { ...loan, ratePct, monthlyPayment: 0 };
@@ -297,11 +307,48 @@ describe('Rate units, repayment rules and strategy priority', () => {
       const a = analyzeDebt(debt);
       const strategy = simulatePayoffStrategy([debt], 0, 'avalanche');
       assert.equal(a.payoffMonths, 600);
+      assert.equal(a.isZeroPrincipalReduction, false);
       assert.equal(strategy.payoffMonths, a.payoffMonths);
       near(a.schedule.at(-1)!.payment, a.firstMonthPayment);
       near(strategy.totalInterest, a.totalInterest);
       near(strategy.totalPaid, debt.principal + a.totalInterest);
     }
+  });
+
+  it('preserves maturity when switching to the same custom payment without forgiving a shortfall', () => {
+    for (const [termMonths, ratePct] of [[360, 3], [600, 4.5]]) {
+      const fixed = analyzeDebt({ ...loan, principal: 1_000_000, termMonths, ratePct });
+      const custom = { ...loan, principal: 1_000_000, ratePct, termMonths: undefined, monthlyPayment: fixed.firstMonthPayment };
+      const result = analyzeDebt(custom);
+      assert.equal(result.payoffMonths, termMonths);
+      assert.equal(result.schedule.at(-1)!.endingBalance, 0);
+      near(result.totalInterest, fixed.totalInterest);
+      for (const strategy of ['avalanche', 'snowball'] as const) {
+        assert.equal(simulatePayoffStrategy([custom], 0, strategy).payoffMonths, termMonths);
+      }
+      const short = analyzeDebt({ ...custom, monthlyPayment: custom.monthlyPayment - 0.01 });
+      assert.ok(short.schedule[termMonths - 1].endingBalance > 0);
+    }
+  });
+
+  it('keeps an exact interest payment from compounding rounding errors into a payoff', () => {
+    const debt = { ...loan, principal: 19_982, ratePct: 84, monthlyPayment: 1398.74 };
+    const result = analyzeDebt(debt);
+    assert.equal(result.payoffMonths, null);
+    near(result.schedule.at(-1)!.endingBalance, debt.principal);
+    assert.equal(simulatePayoffStrategy([debt], 0, 'snowball').payoffMonths, null);
+  });
+
+  it('keeps growing schedules finite and unpaid if compounding exceeds the numeric range', () => {
+    const debt = { ...loan, rateUnit: 'monthly' as const, ratePct: 250, monthlyPayment: 100 };
+    const result = analyzeDebt(debt);
+    assert.equal(result.payoffMonths, null);
+    assert.ok(Number.isFinite(result.totalInterest));
+    assert.ok(result.schedule.every((row) => Number.isFinite(row.endingBalance)));
+    const strategy = simulatePayoffStrategy([debt], 0, 'avalanche');
+    assert.equal(strategy.payoffMonths, null);
+    assert.ok(Number.isFinite(strategy.totalInterest));
+    assert.ok(strategy.monthlyTotals.every((row) => Number.isFinite(row.totalBalance)));
   });
 
   it('gives custom payments priority without silently adding a term for zero', () => {
@@ -322,6 +369,16 @@ describe('Rate units, repayment rules and strategy priority', () => {
     }
   });
 
+  it('starts a one-month payoff chart at the total included in each strategy', () => {
+    const debts = [loan, { ...loan, id: 'off', active: false }, { ...loan, id: 'missing', ratePct: null }];
+    for (const strategy of ['avalanche', 'snowball'] as const) {
+      const result = simulatePayoffStrategy(debts, 15_000, strategy);
+      assert.equal(result.initialBalance, loan.principal);
+      assert.equal(result.payoffMonths, 1);
+      assert.equal(result.monthlyTotals[0].totalBalance, 0);
+    }
+  });
+
   it('breaks ties by smaller initial principal or higher effective rate respectively', () => {
     const first = { ...loan, principal: 500, monthlyPayment: 100 };
     const second = { ...first, id: 'y' };
@@ -335,6 +392,21 @@ describe('Rate units, repayment rules and strategy priority', () => {
 
 describe('Transfer cash flows and non-comparable baselines', () => {
   const input = { model: 'apr', termMonths: 12, ratePct: 0, oneTimeFee: 1200 } as const;
+  it('does not report a cost or savings from floating-point residue', () => {
+    const debt = { ...loan, principal: 30_000, ratePct: 0 };
+    for (const termMonths of [7, 11]) {
+      const result = compareConsolidation([debt], ['x'], { model: 'apr', termMonths, ratePct: 0 })!;
+      assert.equal(result.newTotalInterestAndFees, 0);
+      assert.equal(result.netInterestSavings, 0);
+    }
+    const same = compareConsolidation([{ ...debt, ratePct: 12 }], ['x'], {
+      model: 'apr', termMonths: 12, ratePct: 12,
+    })!;
+    assert.equal(same.netInterestSavings, 0);
+    assert.equal(same.monthlyCashflowDiff, 0);
+    const cent = compareConsolidation([debt], ['x'], { ...input, oneTimeFee: 0.01 })!;
+    near(cent.netInterestSavings!, -0.01);
+  });
   for (const model of ['flat', 'apr'] as const) {
     it(`counts financed and upfront fees once for ${model}`, () => {
       const result = compareConsolidation([loan], ['x'], { ...input, model })!;
@@ -367,6 +439,19 @@ describe('Transfer cash flows and non-comparable baselines', () => {
 });
 
 describe('Restore validation, IRR and settlement boundaries', () => {
+  it('skips empty legacy rate fields while preserving an explicit zero APR', () => {
+    const state = migrateLegacyBackup({ cur: 'HKD', debts: [
+      { type: 'flat', bal: 50_000, apr: '', rate: '', flatRate: '0.14' },
+      { type: 'card', bal: 20_000, apr: '', rate: '2.625' },
+      { type: 'card', bal: 20_000, apr: 0, rate: '2.625' },
+    ] })!;
+    assert.deepEqual(state.debts.map((d) => [d.ratePct, d.rateUnit]), [
+      [0.14, 'monthly'], [2.625, 'monthly'], [0, 'nominal_apr'],
+    ]);
+    assert.deepEqual(simulatePayoffStrategy(state.debts, 0, 'avalanche').excludedMissingRateIds, []);
+    assert.deepEqual(migrateLegacyBackup(JSON.parse(JSON.stringify(state))), state);
+  });
+
   it('rejects unsupported or malformed backups and duplicate keys', () => {
     for (const raw of [
       null, { debts: [] }, { ...backup, version: 99 }, { ...backup, monthlyIncome: 'bad' },

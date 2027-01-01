@@ -21,8 +21,10 @@ export function PayoffChart({
     1,
   );
   const maxBalance = Math.max(
-    avalanche.monthlyTotals[0]?.totalBalance ?? 0,
-    snowball.monthlyTotals[0]?.totalBalance ?? 0,
+    avalanche.initialBalance,
+    snowball.initialBalance,
+    ...avalanche.monthlyTotals.map((p) => p.totalBalance),
+    ...snowball.monthlyTotals.map((p) => p.totalBalance),
     1,
   );
 
@@ -35,9 +37,8 @@ export function PayoffChart({
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  const toPath = (pts: StrategyResult['monthlyTotals']) => {
-    if (pts.length === 0) return '';
-    return pts
+  const toPath = ({ initialBalance, monthlyTotals }: StrategyResult) => {
+    return [{ month: 0, totalBalance: initialBalance }, ...monthlyTotals]
       .map((p, idx) => {
         const x = padL + (p.month / maxMonths) * plotW;
         const y = padT + (1 - p.totalBalance / maxBalance) * plotH;
@@ -83,12 +84,11 @@ export function PayoffChart({
         })}
 
         {/* X-axis ticks */}
-        {[0, 0.5, 1].map((t) => {
-          const x = padL + t * plotW;
-          const m = Math.round(maxMonths * t);
+        {(maxMonths === 1 ? [0, 1] : [0, Math.round(maxMonths / 2), maxMonths]).map((m) => {
+          const x = padL + (m / maxMonths) * plotW;
           return (
             <text
-              key={t}
+              key={m}
               x={x}
               y={height - 10}
               textAnchor="middle"
@@ -103,7 +103,7 @@ export function PayoffChart({
 
         {/* Snowball curve */}
         <path
-          d={toPath(snowball.monthlyTotals)}
+          d={toPath(snowball)}
           fill="none"
           stroke="var(--warn)"
           strokeWidth={2.5}
@@ -112,7 +112,7 @@ export function PayoffChart({
 
         {/* Avalanche curve */}
         <path
-          d={toPath(avalanche.monthlyTotals)}
+          d={toPath(avalanche)}
           fill="none"
           stroke="var(--good)"
           strokeWidth={2.75}

@@ -304,14 +304,34 @@ export function getEffectiveAprPct(debt: DebtItem): number | null {
   return r === null ? null : Math.expm1(12 * Math.log1p(r)) * 100;
 }
 
+// A finite instalment must exceed interest. If rounding would make the two
+// indistinguishable on copy/export, round up to the next representable amount.
+function aprInstalment(debt: DebtItem, rate: number, months: number) {
+  const { principal } = debt;
+  const payment = principal / annuityFactor(rate, months);
+  if (principal <= 0 || !rate) return payment;
+  // Computing interest from the quoted percentage can round differently
+  // from multiplying by the already converted monthly rate.
+  const unit = rateUnitOf(debt);
+  const quoted = unit === 'effective_apr' ? principal * rate
+    : principal * debt.ratePct! / (unit === 'monthly' ? 100 : 1200);
+  const interest = Math.max(principal * rate, quoted);
+  if (payment > interest || !Number.isFinite(interest) || interest === Number.MAX_VALUE) return payment;
+  const amount = new Float64Array([interest]);
+  const bits = new BigUint64Array(amount.buffer);
+  bits[0] += 1n;
+  return amount[0];
+}
+
 // Adjacent terms can round to the same instalment. Keep the original maturity
 // if available. For old records, search the decreasing payments directly so
 // subtracting nearly equal interest and payment amounts cannot lose the term.
-function matchingTerm(principal: number, rate: number, payment: number, hint?: number) {
-  const instalment = (months: number) => principal / annuityFactor(rate, months);
-  if (validTerm(hint) && instalment(hint) === payment) return hint;
-  // Interest and the limiting annuity payment can differ by one rounding step.
-  if (payment <= principal * rate || (rate > 0 && payment <= principal / (1 / rate))) return;
+function matchingTerm(debt: DebtItem, rate: number, payment: number) {
+  const instalment = (months: number) => aprInstalment(debt, rate, months);
+  const hint = debt.termMonths;
+  // Older backups may still have the original, rounded-down amount and a term.
+  if (validTerm(hint) && (instalment(hint) === payment ||
+      debt.principal / annuityFactor(rate, hint) === payment)) return hint;
 
   let low = 1;
   let high = MAX_SIM_MONTHS;
@@ -331,15 +351,16 @@ function preparePayment(debt: DebtItem) {
   let term = debt.model === 'apr' && !debt.monthlyPayment && debt.termMonths !== undefined
     ? checkedTerm(debt.termMonths) : flat?.termMonths;
   const levelPayment = flat?.totalMonthlyPayment ??
-    (term ? debt.principal / annuityFactor(rate, term) : debt.monthlyPayment ?? 0);
+    (term ? aprInstalment(debt, rate, term) : debt.monthlyPayment ?? 0);
 
   if (debt.model === 'apr' && !term && levelPayment > 0) {
-    term = matchingTerm(debt.principal, rate, levelPayment, debt.termMonths);
+    term = matchingTerm(debt, rate, levelPayment);
   }
 
   // Use the PV of remaining instalments on schedule. Repeatedly compounding even
   // sub-cent rounding errors can leave a spurious balance at long maturities.
-  const scheduledBalance = (months: number) => levelPayment * annuityFactor(rate, months);
+  const scheduledBalance = (months: number) =>
+    Math.min(debt.principal, levelPayment * annuityFactor(rate, months));
   const remaining = (balance: number, payment: number, month: number) => {
     if (term && month <= term) {
       const opening = month === 1 ? debt.principal : scheduledBalance(term - month + 1);

@@ -344,6 +344,31 @@ describe('Rate units, repayment rules and strategy priority', () => {
     assert.equal(analyzeDebt({ ...copied, monthlyPayment: copied.monthlyPayment - 0.01 }).payoffMonths, null);
   });
 
+  it('distinguishes a copied long instalment from interest alone without a term hint', () => {
+    for (const [principal, ratePct] of [[1_000_000, 78], [1_000_000, 84], [19_982, 84], [12_000, 87], [12_000, 96]]) {
+      const debt = { ...loan, principal, ratePct, termMonths: 600 };
+      const fixed = analyzeDebt(debt);
+      const custom = { ...debt, termMonths: undefined, monthlyPayment: fixed.firstMonthPayment };
+      const restored = migrateLegacyBackup({ ...backup, debts: [custom] })!.debts[0];
+      assert.equal(analyzeDebt(restored).payoffMonths, 600);
+      assert.deepEqual(analyzeDebt(restored).schedule, fixed.schedule);
+      const interest = { ...custom, monthlyPayment: principal * ratePct / 1200 };
+      assert.equal(analyzeDebt(interest).payoffMonths, null);
+      for (const strategy of ['avalanche', 'snowball'] as const) {
+        assert.equal(simulatePayoffStrategy([restored], 0, strategy).payoffMonths, 600);
+        assert.equal(simulatePayoffStrategy([interest], 0, strategy).payoffMonths, null);
+      }
+    }
+  });
+
+  it('recovers an old limiting instalment above interest and respects an older explicit term', () => {
+    const debt = { ...loan, principal: 1_000_000, ratePct: 78, termMonths: undefined };
+    const rate = getEffectiveMonthlyRate(debt)!;
+    const monthlyPayment = debt.principal / (1 / rate);
+    assert.equal(analyzeDebt({ ...debt, monthlyPayment }).payoffMonths, 600);
+    assert.equal(analyzeDebt({ ...debt, termMonths: 550, ratePct: 84, monthlyPayment: 70_000 }).payoffMonths, 550);
+  });
+
   it('keeps an exact interest payment from compounding rounding errors into a payoff', () => {
     const debt = { ...loan, principal: 19_982, ratePct: 84, monthlyPayment: 1398.74 };
     const result = analyzeDebt(debt);

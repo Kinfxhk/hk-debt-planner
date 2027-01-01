@@ -316,7 +316,7 @@ describe('Rate units, repayment rules and strategy priority', () => {
   });
 
   it('preserves maturity when switching to the same custom payment without forgiving a shortfall', () => {
-    for (const [termMonths, ratePct] of [[360, 3], [600, 4.5]]) {
+    for (const [termMonths, ratePct] of [[360, 3], [600, 4.5], [600, 69], [600, 72]]) {
       const fixed = analyzeDebt({ ...loan, principal: 1_000_000, termMonths, ratePct });
       const custom = { ...loan, principal: 1_000_000, ratePct, termMonths: undefined, monthlyPayment: fixed.firstMonthPayment };
       const result = analyzeDebt(custom);
@@ -329,6 +329,19 @@ describe('Rate units, repayment rules and strategy priority', () => {
       const short = analyzeDebt({ ...custom, monthlyPayment: custom.monthlyPayment - 0.01 });
       assert.ok(short.schedule[termMonths - 1].endingBalance > 0);
     }
+  });
+
+  it('keeps the copied term when different maturities round to the same payment', () => {
+    const debt = { ...loan, principal: 1_000_000, ratePct: 84, termMonths: 550 };
+    const fixed = analyzeDebt(debt);
+    assert.equal(fixed.firstMonthPayment, analyzeDebt({ ...debt, termMonths: 600 }).firstMonthPayment);
+    const copied = { ...debt, monthlyPayment: fixed.firstMonthPayment };
+    const restored = migrateLegacyBackup({ ...backup, debts: [copied] })!.debts[0];
+    assert.deepEqual(analyzeDebt(restored).schedule, fixed.schedule);
+    for (const strategy of ['avalanche', 'snowball'] as const) {
+      assert.equal(simulatePayoffStrategy([restored], 0, strategy).payoffMonths, debt.termMonths);
+    }
+    assert.equal(analyzeDebt({ ...copied, monthlyPayment: copied.monthlyPayment - 0.01 }).payoffMonths, null);
   });
 
   it('keeps an exact interest payment from compounding rounding errors into a payoff', () => {

@@ -530,7 +530,10 @@ export function App() {
                       <select id={`${prefix}-plan`} value={fixed ? 'fixed' : 'custom'}
                         onChange={(e) => updateDebt(debt.id, e.target.value === 'fixed'
                           ? { monthlyPayment: undefined, termMonths: debt.termMonths ?? 12 }
-                          : { monthlyPayment: analysis.firstMonthPayment, termMonths: undefined })}>
+                          : {
+                              monthlyPayment: analysis.firstMonthPayment,
+                              termMonths: analysis.firstMonthPayment > 0 ? debt.termMonths : undefined,
+                            })}>
                         <option value="custom">{t.fields.custom}</option>
                         <option value="fixed">{t.fields.fixedTerm}</option>
                       </select>

@@ -304,6 +304,25 @@ export function getEffectiveAprPct(debt: DebtItem): number | null {
   return r === null ? null : Math.expm1(12 * Math.log1p(r)) * 100;
 }
 
+// Adjacent terms can round to the same instalment. Keep the original maturity
+// if available. For old records, search the decreasing payments directly so
+// subtracting nearly equal interest and payment amounts cannot lose the term.
+function matchingTerm(principal: number, rate: number, payment: number, hint?: number) {
+  const instalment = (months: number) => principal / annuityFactor(rate, months);
+  if (validTerm(hint) && instalment(hint) === payment) return hint;
+  // Interest and the limiting annuity payment can differ by one rounding step.
+  if (payment <= principal * rate || (rate > 0 && payment <= principal / (1 / rate))) return;
+
+  let low = 1;
+  let high = MAX_SIM_MONTHS;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (instalment(mid) >= payment) low = mid;
+    else high = mid - 1;
+  }
+  return instalment(low) === payment ? low : undefined;
+}
+
 // Prepare once per debt. Only card minimums and pure interest payments vary with balance.
 function preparePayment(debt: DebtItem) {
   const flat = flatMetricsFor(debt);
@@ -314,13 +333,8 @@ function preparePayment(debt: DebtItem) {
   const levelPayment = flat?.totalMonthlyPayment ??
     (term ? debt.principal / annuityFactor(rate, term) : debt.monthlyPayment ?? 0);
 
-  // Switching to a custom payment copies the instalment but drops the term.
-  // Reuse the stable schedule only if the payment matches an exact term.
-  const firstPrincipal = levelPayment - debt.principal * rate;
-  if (debt.model === 'apr' && !term && firstPrincipal > Number.EPSILON * debt.principal) {
-    const months = Math.round(rate === 0 ? debt.principal / levelPayment
-      : -Math.log1p(-debt.principal * rate / levelPayment) / Math.log1p(rate));
-    if (validTerm(months) && debt.principal / annuityFactor(rate, months) === levelPayment) term = months;
+  if (debt.model === 'apr' && !term && levelPayment > 0) {
+    term = matchingTerm(debt.principal, rate, levelPayment, debt.termMonths);
   }
 
   // Use the PV of remaining instalments on schedule. Repeatedly compounding even
